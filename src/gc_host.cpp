@@ -775,6 +775,9 @@ struct Machine {
     u32 scene_rel = 0;           // the REL image last run (5 menus/hall, 4 battle; 0 none yet)
     FILE* frame_log = nullptr;   // KAMI_FRAME_LOG: one line per game picture (DEV timing)
     u32 cycle_mul = 256;         // EoP CPU clock scale (256 = stock 100%; locked to 256 on LAN)
+    u64 movie_read_field = 0;    // most recent video field that read a movie file (.bik/.thp/.m2v/.sfd)
+    bool movie_read_seen = false;
+    std::vector<std::pair<u64, u64>> movie_ranges;
     u64 idle_skipped = 0;        // guest cycles skipped by the idle-loop skip
     double slept = 0;            // wall seconds spent pacing (sleeping)
     std::vector<Event> events;   // kept unsorted; scanned for the minimum
@@ -1694,9 +1697,18 @@ void di_start(Machine& m) {
     u64 delay = 20000;
     switch (cmd) {
     case 0xA8: { // read
+        const u64 roff = u64(m.di_regs[3]) << 2;
+        const u64 rlen = m.di_regs[4];
+        for (const auto& mr : m.movie_ranges) {
+            if (roff < mr.second && roff + rlen > mr.first) {
+                m.movie_read_field = m.fields;
+                m.movie_read_seen = true;
+                break;
+            }
+        }
         uint8_t* dst = m.ram_ptr(m.di_regs[5], m.di_regs[4]);
         if (dst)
-            m.disc.read_at(u64(m.di_regs[3]) << 2, dst, m.di_regs[4]);
+            m.disc.read_at(roff, dst, m.di_regs[4]);
         else
             std::fprintf(stderr, "[di] read to unmapped mar=%08x len=%x\n", m.di_regs[5], m.di_regs[4]);
         delay += m.di_regs[4] / 8;
@@ -4884,6 +4896,14 @@ int main(int argc, char** argv) {
         if (!retrace.pc) die("--retrace-wait: address does not name a supported retrace poll");
         std::fprintf(stderr, "kami-gc: retrace poll %08x, getter %08x\n", retrace.pc, retrace.getter);
     }
+    for (const auto& f : m.disc.files()) {
+        if (f.is_dir || f.length == 0 || f.name.size() < 4) continue;
+        std::string ext = f.name.substr(f.name.size() - 4);
+        for (char& ch : ext)
+            if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        if (ext == ".bik" || ext == ".thp" || ext == ".m2v" || ext == ".sfd")
+            m.movie_ranges.emplace_back(u64(f.offset), u64(f.offset) + u64(f.length));
+    }
     if (!m.disc.write_boot_info(m.ram, kRamSize, u32(m.aram.size()), error)) die(error.c_str());
 
     // SRAM defaults (language, sound mode, ...): the IPL exposes these
@@ -5103,8 +5123,9 @@ int main(int argc, char** argv) {
                     g_state_load_path.assign(ctl->load_path, strnlen(ctl->load_path, sizeof ctl->load_path));
                     g_state_load.store(true, std::memory_order_relaxed);
                 }
+                const bool movie_now = m.movie_read_seen && m.fields <= m.movie_read_field + 120u;
                 m.cycle_mul = m.eop.has_extended_controls()
-                                  ? kami::cpu_clock_cycle_mul(m.lan_on, ctl->frame_rate, ctl->cpu_clock, false)
+                                  ? kami::cpu_clock_cycle_mul(m.lan_on, ctl->frame_rate, ctl->cpu_clock, movie_now)
                                   : 256u;
             } else {
                 m.cycle_mul = 256u;

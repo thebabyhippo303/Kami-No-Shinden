@@ -157,8 +157,8 @@ inline const char* approved_prebuilt_core_id(const NimbusModule& mod, const char
 // Host wall-clock speed selector (EoP Performance -> Game speed / fast-forward).
 // 0.0 means uncapped; LAN sessions always lock at 1.0 (100%) so lockstep peers stay in step.
 inline double effective_target_speed(bool cli_uncapped, bool lan_on, double ctl_speed) {
-    if (cli_uncapped) return 0.0;
     if (lan_on) return 1.0;
+    if (cli_uncapped) return 0.0;
     if (!(ctl_speed >= 0.0)) return 1.0;
     return ctl_speed > 16.0 ? 16.0 : ctl_speed;
 }

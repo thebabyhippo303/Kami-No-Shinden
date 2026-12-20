@@ -149,6 +149,7 @@ int main() {
     check(kami::effective_target_speed(false, true, 3.0) == 1.0, "LAN locks speed to 100%");
     check(kami::effective_target_speed(false, true, 0.0) == 1.0, "LAN blocks uncapped speed");
     check(kami::effective_target_speed(true, false, 1.0) == 0.0, "CLI --uncapped overrides menu");
+    check(kami::effective_target_speed(true, true, 0.5) == 1.0, "LAN overrides CLI --uncapped");
 
     check(kami::cpu_clock_cycle_mul(false, 0, 0, false) == 256u, "stock auto clock");
     check(kami::cpu_clock_cycle_mul(false, 0, 200, false) == 128u, "200% CPU clock");
