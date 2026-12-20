@@ -66,6 +66,7 @@
 #include <vector>
 
 #include "cpu_abi.h"
+#include "retrace_wait.h"
 #include "gc_ax.h"
 #include "gc_disc.h"
 #include "gc_lan.h"
@@ -136,6 +137,7 @@ struct Options {
     std::string core;      // lifted module .so (required)
     std::vector<std::string> rel_cores;  // ID:BASE:BSS:PATH, one lifted core per REL module
     std::vector<std::string> rel_images; // ID:BASE:BSS:PREFIX, a REL image inside the main core (Kit 07 images)
+    std::string retrace_wait;            // optional verified VI counter poll
     std::string idle;                    // ADDR:SDA, the OS idle loop (game profile)
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
@@ -174,6 +176,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--rel-core") o.rel_cores.push_back(need("--rel-core"));
         else if (a == "--rel-image") o.rel_images.push_back(need("--rel-image"));
         else if (a == "--idle") o.idle = need("--idle");
+        else if (a == "--retrace-wait") o.retrace_wait = need("--retrace-wait");
         else if (a == "--disc") o.disc = need("--disc");
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
@@ -204,6 +207,7 @@ Options parse_options(int argc, char** argv) {
                 "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
                 "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
                 "                    guest time moves to the next event while it would spin on an empty run queue\n"
+                "  --retrace-wait PC  verify a retrace counter poll and wait one guest event at a time\n"
                 "  --save-dir DIR    memory-card folder (default saves)\n"
                 "  --card-a FILE     slot A memory-card image (default <save-dir>/<GAMEID>-A.raw)\n"
                 "  --frames N        stop after N video fields\n"
@@ -4796,6 +4800,23 @@ int main(int argc, char** argv) {
         m.idle_sda = sda;
         std::fprintf(stderr, "kami-gc: idle loop %08x (run queue r13%+d)\n", pc, sda);
     }
+    const auto read_word = [&](u32 address, u32& word) {
+        const u8* ptr = m.ram_ptr(address, 4);
+        if (!ptr) return false;
+        word = rd32be(ptr);
+        return true;
+    };
+    kami::RetraceWait retrace;
+    if (!opt.retrace_wait.empty()) {
+        char* end = nullptr;
+        errno = 0;
+        const auto pc = std::strtoull(opt.retrace_wait.c_str(), &end, 0);
+        if (errno || *end || pc > UINT32_MAX)
+            die("--retrace-wait expects a 32-bit instruction address");
+        retrace = kami::RetraceWait::decode(u32(pc), read_word);
+        if (!retrace.pc) die("--retrace-wait: address does not name a supported retrace poll");
+        std::fprintf(stderr, "kami-gc: retrace poll %08x, getter %08x\n", retrace.pc, retrace.getter);
+    }
     if (!m.disc.write_boot_info(m.ram, kRamSize, u32(m.aram.size()), error)) die(error.c_str());
 
     // SRAM defaults (language, sound mode, ...): the IPL exposes these
@@ -4854,6 +4875,7 @@ int main(int argc, char** argv) {
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {
             std::string o = opt.idle;
+            if (retrace.pc) o += "|retrace=" + std::to_string(retrace.pc);
             for (const auto& s : opt.rel_images) o += "|" + s;
             for (const auto& s : opt.rel_cores) o += "|" + s.substr(0, s.find(':', s.find(':', s.find(':') + 1) + 1));
             id.options = kami::lan_fingerprint(o.data(), o.size());
@@ -4970,6 +4992,7 @@ int main(int argc, char** argv) {
     u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
     double last_slept = 0, last_gpu_wait = 0;
     bool idle_latched = false;
+    u64 retrace_events = 0, retrace_cycles = 0;
 
     auto run_loop = [&]() {
     while (!m.quit) {
@@ -5011,7 +5034,9 @@ int main(int argc, char** argv) {
         }
         fire_events(m);
         if (m.quit) break;
-        if (idle_latched) {
+        const bool at_retrace = retrace.pc && m.cpu.pc == retrace.pc &&
+                                !m.cpu.exception && !m.cpu.program_exception;
+        if (idle_latched || at_retrace) {
             pe_poll(m);
             cp_update_irq(m);
         }
@@ -5038,6 +5063,20 @@ int main(int argc, char** argv) {
             idle_latched = false;
             m.dec_pending = false;
             m.take_exception(&m.cpu, 0, 0x900, m.cpu.pc, 0);
+        } else if (at_retrace && retrace.waiting(m.cpu, ext_pending || m.dec_pending, read_word)) {
+            // Advance only to the next event. Re-evaluate the guest loads, IRQs
+            // and branch condition before skipping any more work.
+            idle_latched = false;
+            const u64 next = m.next_event_at();
+            if (next != UINT64_MAX && next > m.now) {
+                ++retrace_events;
+                retrace_cycles += next - m.now;
+                m.idle_skipped += next - m.now;
+                m.now = next;
+                m.cpu.timebase = m.tb_base + m.now / kTbRatio;
+                same_pc_slices = 0;
+                skipped_idle = true;
+            }
         } else if (idle_latched && m.idle_pc && m.cpu.pc == m.idle_pc && (m.cpu.msr & kMsrEE)) {
             // Avoid re-entering the lifted 8,192-cycle SelectThread spin on every non-interrupt VI half-line event.
             const uint8_t* q = m.ram_ptr(m.cpu.gpr[13] + u32(m.idle_sda), 4);
@@ -5283,6 +5322,9 @@ int main(int argc, char** argv) {
                      (unsigned long long)m.jaudio.commands, (unsigned long long)m.jaudio.sub_frames_done,
                      (unsigned long long)m.jaudio.voices_ended, (unsigned long long)m.jaudio.voices_stopped);
     if (m.lan) m.lan->bye();
+    if (retrace.pc)
+        std::fprintf(stderr, "kami-gc: retrace wait: %llu events, %llu guest cycles\n",
+                     (unsigned long long)retrace_events, (unsigned long long)retrace_cycles);
     std::fprintf(stderr, "kami-gc: stopped after %llu fields (%.2f guest seconds): %s\n",
                  (unsigned long long)m.fields, double(m.now) / double(kCpuHz),
                  m.stop_reason.empty() ? "done" : m.stop_reason.c_str());

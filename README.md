@@ -109,6 +109,16 @@ python3 -IB scripts/kami.py --work "$WORK" --stage "$APP/Kami-No-Shinden"
 - **Tracing & dumps:** `KAMI_DUMP_RAM`, `KAMI_WATCH_PC`, `KAMI_TRACE_{PAD,MC,ARAM,AI,IRQ,PIMASK,VI,FIN,IPL,FONT,VEC,SLICE,PERF}`, `KAMI_THREADS`, `KAMI_AUDIO_DUMP`, `KAMI_FRAME_LOG`
 - **Performance & sync toggles:** `KAMI_DET_SYNC`, `KAMI_EFB_PEEK`, `KAMI_PLACE`, `KAMI_HUGETEXT`, `KAMI_HUGERAM`
 
+**Optional retrace waits.** A port can pass `--retrace-wait PC` to identify a
+loop that waits for the difference between a VI counter and a saved count
+to reach a period read from memory. The host verifies the call, getter,
+loads, unsigned comparison and back edge before accepting the address.
+The first iteration runs in the lifted core. While another iteration would
+leave the registers unchanged, the host advances only to the next scheduled
+event. It checks the instructions, registers, memory and interrupts again
+after every event. The option is off by default and contributes to the LAN
+options fingerprint when enabled.
+
 Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-image`, `--idle`, `--disc`, `--eop`, `--eop-dir`, `--save-dir`, `--lan-host`, `--lan-join`, etc.).
 
 ---
