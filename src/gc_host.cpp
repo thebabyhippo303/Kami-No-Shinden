@@ -4695,9 +4695,6 @@ int main(int argc, char** argv) {
     if (!m.disc.load(opt.disc, error)) die(error.c_str());
     std::fprintf(stderr, "kami-gc: %s (%s) %s\n", m.disc.game_id().c_str(), m.disc.title().c_str(),
                  m.disc.is_disc() ? "disc image" : "bare DOL");
-    if (m.disc.is_disc() && m.disc.game_id() != "GBTE70")
-        std::fprintf(stderr, "kami-gc: warning: disc id is %s, this port runs GBTE70 (Beyblade VForce)\n",
-                     m.disc.game_id().c_str());
 
     m.cores.push_back(load_core(opt.core));
     m.core_lib = m.cores[0].lib;
