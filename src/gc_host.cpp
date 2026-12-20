@@ -77,6 +77,7 @@
 extern "C" void kami_android_renderer_loaded(const char* path);
 #endif
 #include "gx_abi.h"
+#include "gx_preload.h"
 #include "hashi/gc_dev.h"
 
 namespace {
@@ -331,6 +332,7 @@ class EopSession {
             dlsym(lib_, "sagas_gx_graphics_set_hotkey"));
         controls_ = reinterpret_cast<SagasControlsHead* (*)(void*)>(dlsym(lib_, "sagas_gx_graphics_controls"));
         stream_reset_ = reinterpret_cast<void (*)(void*)>(dlsym(lib_, "sagas_gx_stream_reset"));
+        attach_ram_ = reinterpret_cast<decltype(attach_ram_)>(dlsym(lib_, "sagas_gx_graphics_attach_ram"));
         ram_ = ram;
         ram_bytes_ = ram_bytes;
         gx_ = graphics_open_(ram, ram_bytes, output_dir.c_str(), "vulkan");
@@ -417,18 +419,40 @@ class EopSession {
 
     // ---- save states
     GxShadow shadow; // kept by the stream tap, on the CPU thread
+    kami::GxPreload preload;
+    bool can_restore_preloads() const { return attach_ram_ != nullptr; }
     bool can_load_states() const { return stream_reset_ && gxapi_ && stream_; }
     void set_hotkey(void (*cb)(void*, int, int), void* user) {
         if (set_hotkey_ && gx_) set_hotkey_(gx_, cb, user);
     }
     SagasControlsHead* controls() { return controls_ && gx_ ? controls_(gx_) : nullptr; }
     // After a load: the renderer drops its stream state, then gets every register the loaded shadow knows (CP, XF,
-    // then BP; BP actions never) as ordinary records in one batch. The tap sees them, so the shadow stays exact.
+    // then BP). Restore preloaded texture bytes before binding the images.
+    // Never replay an EFB copy, finish or token from the saved registers.
     void reload_registers() {
         sync();
         stream_reset_(gx_);
         gxapi_->invalidate(stream_);
         const GxShadow sh = shadow;
+        auto bp = [&](u32 r, u32 v) {
+            tnrp::NimbusGxCmd* cmd = put(tnrp::kGxBp, 5u, 0u);
+            cmd->a = r;
+            cmd->b = v & 0xFFFFFFu;
+        };
+        if (!preload.bytes.empty() && can_restore_preloads()) {
+            // Both source switches are fenced. Only the two typed TMEM
+            // uploads see the saved image. Guest RAM is never overwritten.
+            sync();
+            attach_ram_(gx_, preload.bytes.data(), unsigned(preload.bytes.size()));
+            restoring_preload_ = true;
+            kami::GxPreload::replay(bp);
+            sync();
+            attach_ram_(gx_, ram_, ram_bytes_);
+            restoring_preload_ = false;
+            shadow = sh;
+            for (u32 r = 0x60; r <= 0x62; ++r)
+                if (sh.bp_ok[r]) bp(r, sh.bp[r]);
+        }
         for (u32 r = 0; r < 256; ++r)
             if (sh.cp_ok[r]) {
                 tnrp::NimbusGxCmd* c = put(tnrp::kGxCp, 6u, 0u);
@@ -447,11 +471,7 @@ class EopSession {
             a += n;
         }
         for (u32 r = 0; r < 256; ++r)
-            if (sh.bp_ok[r] && !bp_is_action(r)) {
-                tnrp::NimbusGxCmd* c = put(tnrp::kGxBp, 5u, 0u);
-                c->a = r;
-                c->b = sh.bp[r] & 0xFFFFFFu;
-            }
+            if (sh.bp_ok[r] && !bp_is_action(r)) bp(r, sh.bp[r]);
         publish();
     }
     void gx_draw(uint32_t op, uint32_t count, const uint8_t* verts, uint32_t bytes) {
@@ -573,6 +593,9 @@ class EopSession {
             } else if (sh.bp_ok[r]) {
                 sh.bp[r] = (sh.bp[r] & ~sh.bp_mask) | (v & sh.bp_mask);
             }
+            if (r == 0x63 && v && !restoring_preload_ && attach_ram_) {
+                preload.capture(ram_, ram_bytes_, sh.bp[0x60], sh.bp[0x61], sh.bp[0x62], v);
+            }
             sh.bp_mask = 0xFFFFFFu;
             break;
         }
@@ -653,6 +676,8 @@ class EopSession {
     void (*set_hotkey_)(void*, void (*)(void*, int, int), void*) = nullptr;
     SagasControlsHead* (*controls_)(void*) = nullptr;
     void (*stream_reset_)(void*) = nullptr;
+    void (*attach_ram_)(void*, const void*, unsigned) = nullptr;
+    bool restoring_preload_ = false;
     const uint8_t* ram_ = nullptr;
     uint32_t ram_bytes_ = 0;
 };
@@ -3476,6 +3501,9 @@ void live_input(const SagasLivePad* pad) {
 // again. The memory card is not part of it either: a load never takes a player's saves back.
 constexpr char kStateMagic[8] = {'F', 'N', 'S', 'T', 'A', 'T', 'E', '1'};
 constexpr u32 kStateVersion = 1;
+// Version 2 adds exactly one 1 MiB TMEM image. Games without preloads keep
+// writing version 1, and an existing v1 file can still be read.
+constexpr u32 kPreloadStateVersion = 2;
 std::atomic<bool> g_state_save{false}, g_state_load{false};
 std::string g_state_load_path; // empty: the newest state (set before g_state_load)
 bool g_pace_reset = false;     // guest time moved under the pacing and the overlay's counters
@@ -3653,7 +3681,7 @@ bool save_state(Machine& m) {
     char magic[8];
     std::memcpy(magic, kStateMagic, 8);
     io.raw(magic, 8);
-    u32 version = kStateVersion;
+    u32 version = m.eop.preload.bytes.empty() ? kStateVersion : kPreloadStateVersion;
     io.pod(version);
     char game[8]{};
     std::memcpy(game, m.module->game, 8);
@@ -3661,6 +3689,7 @@ bool save_state(Machine& m) {
     u64 fp = state_core_fingerprint(m);
     io.pod(fp);
     state_fields(m, io);
+    if (version == kPreloadStateVersion) io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
     const std::string dir = state_dir(m);
     ensure_dir(dir);
     char stamp[32];
@@ -3711,7 +3740,9 @@ bool load_state(Machine& m, std::string path) {
     io.raw(game, 8);
     io.pod(fp);
     const char* why = !io.ok || std::memcmp(magic, kStateMagic, 8) ? "not a state of this port"
-                      : version != kStateVersion                     ? "made by another state version"
+                      : version != kStateVersion && version != kPreloadStateVersion ? "made by another state version"
+                      : version == kPreloadStateVersion && !m.eop.can_restore_preloads() ? "renderer lacks texture preload restore"
+                      : version == kPreloadStateVersion && buf.size() < io.pos + kami::GxPreload::size ? "short texture state"
                       : std::memcmp(game, m.module->game, 6)         ? "made for another game"
                       : fp != state_core_fingerprint(m)              ? "made with another lift of the game (states belong to one core)"
                                                                      : nullptr;
@@ -3722,6 +3753,12 @@ bool load_state(Machine& m, std::string path) {
     m.eop.sync();
     m.eop.wait_executed();
     state_fields(m, io);
+    if (version == kPreloadStateVersion) {
+        m.eop.preload.bytes.resize(kami::GxPreload::size);
+        io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
+    } else {
+        m.eop.preload.bytes.clear();
+    }
     if (!io.ok || io.pos != buf.size()) m.loud_stop("save state truncated or malformed while loading", u32(io.pos));
     m.module->restore(&m.cpu);
     use_core_gx(m, m.active_core);

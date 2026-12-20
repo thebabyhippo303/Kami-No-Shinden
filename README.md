@@ -119,6 +119,14 @@ event. It checks the instructions, registers, memory and interrupts again
 after every event. The option is off by default and contributes to the LAN
 options fingerprint when enabled.
 
+**Preloaded textures in save states.** A game may upload a texture and
+reuse its source buffer long before the next save. After the first such
+upload, a new state includes the current 1 MiB of texture memory (format
+version 2). The host restores it before binding texture images. Games that
+have made no preloads continue to write version 1. The loader still reads
+version 1, but those files lack the original upload bytes. For a legacy
+state with damaged text, start from an in-game save and make a fresh state.
+
 Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-image`, `--idle`, `--disc`, `--eop`, `--eop-dir`, `--save-dir`, `--lan-host`, `--lan-join`, etc.).
 
 ---
