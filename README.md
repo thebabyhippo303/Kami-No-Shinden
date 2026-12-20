@@ -25,7 +25,7 @@
 | Shadow the Hedgehog (`GUPE8P`) | Harvest Moon: A Wonderful Life (`GYWEE9`) | Beyblade VForce (`GBTE70`) |
 | :---: | :---: | :---: |
 | <a href="https://github.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp"><img src="https://raw.githubusercontent.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp/main/docs/screenshots/westopolis.jpg" alt="Shadow the Hedgehog running on kami-gc" width="275"></a> | <a href="https://github.com/thebabyhippo303/Harvest-Moon-AWL-GC-RECOMP"><img src="https://raw.githubusercontent.com/thebabyhippo303/Harvest-Moon-AWL-GC-RECOMP/main/docs/screenshots/farm-morning.png" alt="Harvest Moon: A Wonderful Life running natively" width="275"></a> | <a href="https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template"><img src="https://raw.githubusercontent.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/main/docs/screenshots/battle.png" alt="Beyblade VForce running natively" width="275"></a> |
-| **`main.dol` (34,454 funcs)** · Linux + Windows `kami-gc` (`66b5faa`), Android APK built | **`main.dol` + 3 REL placements** · Desktop + Android pinned to `3a2ebd5` | **`main.dol` + `menu.rel` + `battle.rel`** · Host timing/idle origin (`14eaa48`; pin migration in progress) |
+| **`main.dol` (34,454 funcs)** · Linux + Windows `kami-gc` (`66b5faa`), Android APK built | **`main.dol` + 3 REL placements** · Desktop + Android pinned to `66909d0` | **`main.dol` + `menu.rel` + `battle.rel`** · Migrated to `66909d0` (`fc110cd`, `-9,876` lines deleted) |
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp/main/docs/screenshots/windows-sonic.png" alt="Shadow the Hedgehog Windows 11 x64 kami-gc.exe live screenshot" width="520"><br>
@@ -52,7 +52,7 @@
 
 - **Lifted PowerPC core runner:** Executes statically recompiled GameCube `main.dol` and multi-REL (`--rel-image`) native cores produced by [Nimbus Lifter](https://github.com/thebabyhippo303/Nimbus-Lifter) with zero emulation and zero interpreter fallback.
 - **Direct GX typed stream:** Submits typed `NimbusGxCmd` records directly to [Eye of Providence](https://github.com/thebabyhippo303/eye-of-providence) (`libsagas_live_graphics.so`/`.dll`) with zero GX FIFO parsing (`0` FIFO bytes).
-- **Low-overhead timing & idle skipping:** Amortizes wall-clock polling across guest slices (cutting Cortex-A77 EL1 timer-trap overhead by `~40%` on Snapdragon 865) and latches `SelectThread` idle loops (`--idle ADDR:SDA`) across non-interrupt VI half-lines.
+- **Low-overhead timing, idle skipping & multi-REL fastmem:** Amortizes wall-clock polling across guest slices (`-48.5%` SDLThread cycles on Beyblade Snapdragon 865 A/B), latches `SelectThread` idle loops (`--idle ADDR:SDA`) across non-interrupt VI half-lines, supports opt-in verified `--retrace-wait PC` (`6731f6b`, off by default), and binds per-image VMEM slots + active Direct GX buffers for 4 GiB arena naked fastmem (`66909d0`).
 - **Full GameCube hardware services:** VI (exact half-line display interrupts), PE, CP, SI (1–4 pads + local 2P), EXI (Memory Card Slot A/B + reproducible DejaVu-based IPL font generator), DI/DVD disc image + bounded FST parser (`kami_disc`), DSP/AX/MusyX audio (`gc_ax`), and ARAM.
 - **Cross-platform `KMGL` LAN lockstep:** Deterministic 2-player UDP input lockstep (`KMGL`, auto-scoped by 6-char GameCube disc ID + core/options fingerprint) with memory-card transfer and periodic 24 MiB guest-RAM hash checks across Linux, Windows, and Android.
 - **Android arm64 single-image loader:** Caches `dlopen` handles across multi-REL aliases (saving 100–200 MiB RAM vs. duplicate `memfd` mappings) and exports `kami_host_main` / `kami_android_renderer_loaded` via `android/CMakeLists.txt`.
@@ -126,7 +126,7 @@ Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-ima
 ## Tests & Source Gate
 
 ```bash
-ctest --test-dir build --output-on-failure   # hashi_gc_dev + disc_table contract tests
+ctest --test-dir build --output-on-failure   # hashi_gc_dev + disc_table + retrace_wait contract tests
 scripts/gate.sh                               # source cleanliness & cross-port rules
 ```
 
