@@ -275,14 +275,20 @@ struct NpStats {
     double peer_ping_ms[4];
     char relay_name[32];
 };
-// The head of the renderer's SagasControls (gx_session.h): the F1 menu's save / load requests. Only these leading
-// fields are used; the renderer owns the struct.
+// The renderer's SagasControls prefix (gx_session.h): speed, pause, save / load requests, game ID, frame rate and CPU
+// clock. The renderer owns the struct; fields past load_path are accessed only when sagas_gx_graphics_controls_size
+// confirms the library's struct includes them.
 struct SagasControlsHead {
     volatile double speed;
     volatile int paused;
     volatile int save_request; // 1: save a state now
     volatile int load_request; // 1: load load_path (empty: the newest)
     char load_path[512];
+    volatile int cheats_enabled;
+    volatile unsigned cheats_gen, cheats_ack;
+    char game_id[8];
+    volatile int frame_rate;
+    volatile int cpu_clock;
 };
 // The GX register file as the renderer was last handed it (BP, CP, XF), kept from the typed stream so that a loaded
 // state can hand every register to the renderer again. ok[] marks the registers whose value is known.
@@ -332,6 +338,8 @@ class EopSession {
         set_hotkey_ = reinterpret_cast<void (*)(void*, void (*)(void*, int, int), void*)>(
             dlsym(lib_, "sagas_gx_graphics_set_hotkey"));
         controls_ = reinterpret_cast<SagasControlsHead* (*)(void*)>(dlsym(lib_, "sagas_gx_graphics_controls"));
+        if (auto sz_fn = reinterpret_cast<unsigned (*)(void)>(dlsym(lib_, "sagas_gx_graphics_controls_size")))
+            controls_size_ = sz_fn();
         stream_reset_ = reinterpret_cast<void (*)(void*)>(dlsym(lib_, "sagas_gx_stream_reset"));
         attach_ram_ = reinterpret_cast<decltype(attach_ram_)>(dlsym(lib_, "sagas_gx_graphics_attach_ram"));
         ram_ = ram;
@@ -427,6 +435,13 @@ class EopSession {
         if (set_hotkey_ && gx_) set_hotkey_(gx_, cb, user);
     }
     SagasControlsHead* controls() { return controls_ && gx_ ? controls_(gx_) : nullptr; }
+    bool has_extended_controls() const { return controls_size_ >= sizeof(SagasControlsHead); }
+    void set_game_id(const std::string& gid) {
+        if (SagasControlsHead* ctl = controls(); ctl && has_extended_controls()) {
+            std::memset(ctl->game_id, 0, sizeof ctl->game_id);
+            std::memcpy(ctl->game_id, gid.data(), std::min<size_t>(gid.size(), sizeof(ctl->game_id) - 1));
+        }
+    }
     // After a load: the renderer drops its stream state, then gets every register the loaded shadow knows (CP, XF,
     // then BP). Restore preloaded texture bytes before binding the images.
     // Never replay an EFB copy, finish or token from the saved registers.
@@ -676,6 +691,7 @@ class EopSession {
     int (*efb_peek_z_)(void*, unsigned, unsigned, unsigned*) = nullptr;
     void (*set_hotkey_)(void*, void (*)(void*, int, int), void*) = nullptr;
     SagasControlsHead* (*controls_)(void*) = nullptr;
+    unsigned controls_size_ = 0;
     void (*stream_reset_)(void*) = nullptr;
     void (*attach_ram_)(void*, const void*, unsigned) = nullptr;
     bool restoring_preload_ = false;
@@ -758,6 +774,7 @@ struct Machine {
     s32 idle_sda = 0;            // its run-queue word, relative to r13
     u32 scene_rel = 0;           // the REL image last run (5 menus/hall, 4 battle; 0 none yet)
     FILE* frame_log = nullptr;   // KAMI_FRAME_LOG: one line per game picture (DEV timing)
+    u32 cycle_mul = 256;         // EoP CPU clock scale (256 = stock 100%; locked to 256 on LAN)
     u64 idle_skipped = 0;        // guest cycles skipped by the idle-loop skip
     double slept = 0;            // wall seconds spent pacing (sleeping)
     std::vector<Event> events;   // kept unsorted; scanned for the minimum
@@ -4719,13 +4736,18 @@ int host_service(NimbusCPU* c) {
     Machine& m = *g_machine;
     if (++g_service_streak > 64) return 0;
     const s64 used = g_slice_budget - c->downcount;
-    if (used > 0) m.now += u64(used);
+    if (used > 0) m.now += kami::charge_cycles(u64(used), m.cycle_mul);
     m.cpu.timebase = m.tb_base + m.now / kTbRatio;
     gx_flush(m);
     if (m.now >= m.next_event_at()) fire_events(m);
     pe_poll(m);
     cp_update_irq(m);
     publish_irq(m);
+    if (m.quit || g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed))
+        return 0;
+    if (!m.lan_on) {
+        if (const SagasControlsHead* ctl = m.eop.controls(); ctl && ctl->paused) return 0;
+    }
     const u64 nxt = m.next_event_at();
     g_slice_budget = s64(std::max<u64>(1, std::min<u64>(nxt > m.now ? nxt - m.now : 1, kSliceCycles)));
     c->downcount = g_slice_budget;
@@ -4904,6 +4926,11 @@ int main(int argc, char** argv) {
         kami::CoreIdentity core_id;
         for (const Core& c : m.cores) {
             const char* build = static_cast<const char*>(csym(c, "nimbus_core_build_id_v1"));
+            std::string file_sha;
+            if (!build && c.rel_id == 0) {
+                file_sha = kami::file_sha256_hex(c.path);
+                build = kami::approved_prebuilt_core_id(*c.module, file_sha.c_str());
+            }
             const bool gx = csym(c, "nimbus_gx_stream") != nullptr;
             if (!core_id.add(*c.module, build, c.rel_id, c.rel_base, c.rel_bss, gx))
                 die("LAN: missing core build ID. Rebuild the game core on both devices with the same recipe.");
@@ -4985,6 +5012,24 @@ int main(int argc, char** argv) {
     ensure_dir(opt.eop_dir);
     if (!m.eop.open(opt.eop, m.ram, kRamSize, opt.eop_dir))
         die("Eye of Providence session failed to open (this port has no other renderer)");
+    m.eop.set_game_id(m.disc.game_id());
+    if (m.lan) {
+        const kami::LanStatus ls = m.lan->status();
+        NpStats np{};
+        np.active = ls.active;
+        np.is_host = ls.is_host;
+        np.delay_fields = ls.delay;
+        np.peers = 2;
+        np.ping_ms = ls.ping_ms;
+        np.ping_p95_ms = ls.ping_p95_ms;
+        std::snprintf(np.state, sizeof np.state, "%s", ls.state.c_str());
+        std::snprintf(np.peer_name, sizeof np.peer_name, "%s", ls.peer_name.c_str());
+        std::snprintf(np.path, sizeof np.path, "direct");
+        np.relay_ms = -1;
+        np.slot = ls.is_host ? 0 : 1;
+        np.slot_count = 2;
+        m.eop.netplay_stats(np);
+    }
     m.eop.set_input(live_input);
     m.eop.set_hotkey(state_hotkey, nullptr); // F5 save state, F7 load the newest
 
@@ -5026,6 +5071,8 @@ int main(int argc, char** argv) {
     constexpr u64 kHostPollCycles = kVIFieldCycles / 16; // ~1.03 ms guest time (~16x per VI field)
     auto pace_wall = wall_start;
     u64 pace_now = 0;
+    double anchor_speed = -1.0;
+    bool paused_hold = false;
     auto last_t = wall_start;
     u64 last_now = 0, last_fields = 0, last_flips = 0, last_skip = 0;
     double last_slept = 0, last_gpu_wait = 0;
@@ -5034,17 +5081,19 @@ int main(int argc, char** argv) {
 
     auto run_loop = [&]() {
     while (!m.quit) {
-        const bool do_poll = (m.now >= next_host_poll_now) || (++slices_since_poll >= 64) ||
+        const bool do_poll = paused_hold || (m.now >= next_host_poll_now) || (++slices_since_poll >= 64) ||
                              g_pace_reset || g_state_save.load(std::memory_order_relaxed) ||
                              g_state_load.load(std::memory_order_relaxed);
         if (do_poll) {
             slices_since_poll = 0;
+            paused_hold = false;
             if (m.eop.closed()) {
                 m.quit = true;
                 m.stop_reason = "renderer window closed";
                 break;
             }
-            if (SagasControlsHead* ctl = m.eop.controls()) {
+            SagasControlsHead* ctl = m.eop.controls();
+            if (ctl) {
                 if (ctl->save_request) {
                     ctl->save_request = 0;
                     g_state_save.store(true, std::memory_order_relaxed);
@@ -5054,6 +5103,11 @@ int main(int argc, char** argv) {
                     g_state_load_path.assign(ctl->load_path, strnlen(ctl->load_path, sizeof ctl->load_path));
                     g_state_load.store(true, std::memory_order_relaxed);
                 }
+                m.cycle_mul = m.eop.has_extended_controls()
+                                  ? kami::cpu_clock_cycle_mul(m.lan_on, ctl->frame_rate, ctl->cpu_clock, false)
+                                  : 256u;
+            } else {
+                m.cycle_mul = 256u;
             }
             if (m.lan_on && (g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed))) {
                 g_state_save.store(false, std::memory_order_relaxed);
@@ -5068,6 +5122,31 @@ int main(int argc, char** argv) {
                 last_pc = 0;
                 same_pc_slices = 0;
                 idle_latched = false;
+            }
+            if (!m.lan_on && ctl && ctl->paused) {
+                paused_hold = true;
+                gx_flush(m);
+                m.eop.publish();
+                if (opt.max_seconds) {
+                    const auto now_t = std::chrono::steady_clock::now();
+                    if (u64(std::chrono::duration_cast<std::chrono::seconds>(now_t - wall_start).count()) >= opt.max_seconds) {
+                        m.quit = true;
+                        m.stop_reason = "wall-clock limit";
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const auto after_pause = std::chrono::steady_clock::now();
+                pace_wall = after_pause;
+                pace_now = m.now;
+                last_t = after_pause;
+                last_now = m.now;
+                last_fields = m.fields;
+                last_flips = m.xfb_flips;
+                last_skip = m.idle_skipped;
+                last_slept = m.slept;
+                last_gpu_wait = m.gpu_wait_s;
+                continue;
             }
         }
         fire_events(m);
@@ -5173,7 +5252,7 @@ int main(int argc, char** argv) {
         }
         s64 consumed = g_slice_budget - m.cpu.downcount;
         if (consumed < 1) consumed = 1;
-        m.now += std::max<u64>(u64(consumed), m.slice_extra); // device stalls are part of the slice
+        m.now += std::max<u64>(kami::charge_cycles(u64(consumed), m.cycle_mul), m.slice_extra); // device stalls are part of the slice
         m.slice_extra = 0;
         m.cpu.timebase = m.tb_base + m.now / kTbRatio;        // timebase runs at CPU/12
         gx_flush(m);  // the slice's typed records reach the renderer
@@ -5229,22 +5308,28 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            if (!opt.uncapped) {
-                // Pace wall time to guest time; only --uncapped runs go flat out
-                // (--frames and --seconds are stop conditions, not speed settings).
+            const SagasControlsHead* pace_ctl = m.eop.controls();
+            const double target_speed =
+                kami::effective_target_speed(opt.uncapped, m.lan_on, pace_ctl ? double(pace_ctl->speed) : 1.0);
+            if (g_pace_reset || target_speed != anchor_speed) { // speed change or loaded state re-anchors origin
+                pace_wall = t;
+                pace_now = m.now;
+                anchor_speed = target_speed;
+            }
+            if (target_speed > 0.0) {
+                // Pace wall time to guest time scaled by target_speed (1.0 = 100%,
+                // 0.0 = uncapped via EoP speed selector or --uncapped; LAN locks to 1.0).
                 // Paced against a moving origin: when the guest falls more than
                 // 100 ms behind (startup, shader builds), the debt is dropped
                 // instead of being run off at full speed.
-                if (g_pace_reset) { // a loaded state moved guest time
-                    pace_wall = t;
-                    pace_now = m.now;
-                }
                 auto wall = t - pace_wall;
-                auto guest = std::chrono::milliseconds(u64((m.now - pace_now) * 1000 / kCpuHz));
+                auto guest = std::chrono::nanoseconds(
+                    u64(double(m.now - pace_now) * 1e9 / (double(kCpuHz) * target_speed)));
                 if (wall > guest + std::chrono::milliseconds(100)) {
                     pace_wall = t;
                     pace_now = m.now;
-                    wall = guest = {};
+                    wall = {};
+                    guest = {};
                 }
                 if (guest > wall + std::chrono::milliseconds(2)) {
                     const auto nap = guest - wall;

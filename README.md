@@ -122,9 +122,20 @@ change the ID.
 Before the host sends a memory card, KMGL compares the build IDs, loaded
 function ranges and hashes, module versions and scene placements. Native
 addresses and executable file formats can differ. This compatibility
-check does not authenticate players. Older cores without an ID still work offline.
-Rebuild them from the original portable sources with an updated builder
-before choosing LAN. Both players should use the same build settings.
+check does not authenticate players. Verified prebuilt 2.4 core binaries (whose exact SHA-256 and module shape match
+the cross-platform family table in `src/core_identity.h`) resolve to their
+canonical family ID automatically across Linux (`v3`/`base`), Windows, and
+Android, while still refusing to pair against DIY rebuilds or modified files.
+Any other unstamped core works offline and stops loudly before LAN card
+transfer until both players build with the same recipe.
+
+**In-game speed, pause, and CPU clock (`SagasControls`).** Offline sessions
+follow Eye of Providence's live `Performance` controls (`Game speed` `0%..400%`
+and fast-forward, `Pause while this menu is open`, and `CPU clock` scaling),
+re-anchoring the wall-clock origin on every change so switching speeds never
+creates catch-up bursts. Active `KMGL` LAN sessions lock pacing to `100%`,
+keep guest CPU timing at `100%`, and ignore pause requests so lockstep peers
+stay synchronized.
 
 **Optional retrace waits.** A port can pass `--retrace-wait PC` to identify a
 loop that waits for the difference between a VI counter and a saved count
