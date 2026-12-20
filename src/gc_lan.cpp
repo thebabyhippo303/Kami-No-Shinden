@@ -160,16 +160,16 @@ std::vector<uint32_t> lan_broadcast_addrs(int sock) {
     return out;
 }
 
-const char* refuse_reason(const LanIdentity& mine, const LanIdentity& theirs) {
+} // namespace
+
+const char* lan_refusal(const LanIdentity& mine, const LanIdentity& theirs) {
     if (std::memcmp(mine.game_id, theirs.game_id, sizeof mine.game_id) != 0) return "That device is playing another game.";
     if (mine.disc != theirs.disc) return "The two discs are different images of the game (use the same dump on both devices).";
-    if (mine.core != theirs.core) return "The two devices have different game cores.";
+    if (mine.core != theirs.core) return "Different core builds. Use the same core version and build settings on both devices.";
     if (mine.host != theirs.host) return "The two devices have different versions of this port.";
     if (mine.options != theirs.options) return "The two devices start the game with different options.";
     return nullptr;
 }
-
-} // namespace
 
 uint64_t lan_fingerprint(const void* data, size_t size, uint64_t h) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
@@ -267,11 +267,18 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
             theirs.disc = r.u64(); theirs.core = r.u64(); theirs.host = r.u64(); theirs.options = r.u64();
             const std::string name = r.text(32);
             if (!r.ok) continue;
-            if (const char* why = refuse_reason(id_, theirs)) {
+            if (const char* why = lan_refusal(id_, theirs)) {
                 std::fprintf(stderr, "kami-gc: LAN: refused %s: %s\n", name.c_str(), why);
                 Writer w(REFUSE, session_of(pkt));
                 w.text(why, 96);
                 send(w.b);
+                if (id_.core != theirs.core && id_.disc == theirs.disc &&
+                    !std::memcmp(id_.game_id, theirs.game_id, sizeof id_.game_id)) {
+                    // Give the host launcher the same actionable error as the joiner.
+                    if (beacon >= 0) close_socket(beacon);
+                    error = std::string("LAN: ") + why;
+                    return false;
+                }
                 continue;
             }
             session_ = session_of(pkt);

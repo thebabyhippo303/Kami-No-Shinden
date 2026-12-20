@@ -70,6 +70,7 @@
 #include "gc_ax.h"
 #include "gc_disc.h"
 #include "gc_lan.h"
+#include "core_identity.h"
 #include "os.h"
 #if defined(__ANDROID__)
 #include <android/dlext.h>
@@ -4898,23 +4899,16 @@ int main(int argc, char** argv) {
             if (!m.disc.is_disc()) h = kami::lan_file_fingerprint(opt.disc, h);
             id.disc = h;
         }
-        // Cross-platform identity (Linux x86-64, Windows x64, Android arm64):
-        // Compare logical core ABI/layout and host protocol/determinism version rather than OS-specific
-        // executable/library bytes; the 60-field main-RAM hash check verifies determinism on every pair.
-        {
-            uint64_t ch = kami::lan_fingerprint("bey-core-abi-v1", 15);
-            for (const Core& c : m.cores) {
-                const u32 meta[4] = {
-                    c.module ? c.module->module_version : 0u,
-                    c.module ? c.module->state_version : 0u,
-                    c.module ? c.module->state_bytes : 0u,
-                    c.has_gx ? 1u : 0u,
-                };
-                if (c.module) ch = kami::lan_fingerprint(c.module->game, sizeof(c.module->game), ch);
-                ch = kami::lan_fingerprint(meta, sizeof(meta), ch);
-            }
-            id.core = ch;
+        // Check every image before opening a LAN socket or transferring Slot A.
+        // Direct GX wiring happens later, so inspect the actual export here.
+        kami::CoreIdentity core_id;
+        for (const Core& c : m.cores) {
+            const char* build = static_cast<const char*>(csym(c, "nimbus_core_build_id_v1"));
+            const bool gx = csym(c, "nimbus_gx_stream") != nullptr;
+            if (!core_id.add(*c.module, build, c.rel_id, c.rel_base, c.rel_bss, gx))
+                die("LAN: missing core build ID. Rebuild the game core on both devices with the same recipe.");
         }
+        id.core = core_id.value;
         static constexpr const char kLanHostProto[] = "kami-gc-lan-v1";
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {

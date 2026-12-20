@@ -54,7 +54,7 @@
 - **Direct GX typed stream:** Submits typed `NimbusGxCmd` records directly to [Eye of Providence](https://github.com/thebabyhippo303/eye-of-providence) (`libsagas_live_graphics.so`/`.dll`) with zero GX FIFO parsing (`0` FIFO bytes).
 - **Low-overhead timing, idle skipping & multi-REL fastmem:** Amortizes wall-clock polling across guest slices (`-48.5%` SDLThread cycles on Beyblade Snapdragon 865 A/B), latches `SelectThread` idle loops (`--idle ADDR:SDA`) across non-interrupt VI half-lines, supports opt-in verified `--retrace-wait PC` (`6731f6b`, off by default), preserves preloaded TMEM bytes across cold `F5`/`F7` save-state restores (`gx_preload.h`, `8694df3`), and binds per-image VMEM slots + active Direct GX buffers (`66909d0`). Ports default to checked memory (`FASTMEM=0`) on Android (ART `libsigchain` `SIGSEGV` overhead) and Windows x64 (`KUSER_SHARED_DATA` at `0x7ffe0000`).
 - **Full GameCube hardware services:** VI (exact half-line display interrupts), PE, CP, SI (1–4 pads + local 2P), EXI (Memory Card Slot A/B + reproducible DejaVu-based IPL font generator), DI/DVD disc image + bounded FST parser (`kami_disc`), DSP/AX/MusyX audio (`gc_ax`), and ARAM.
-- **Cross-platform `KMGL` LAN lockstep:** Deterministic 2-player UDP input lockstep (`KMGL`, auto-scoped by 6-char GameCube disc ID + core/options fingerprint) with memory-card transfer and periodic 24 MiB guest-RAM hash checks across Linux, Windows, and Android. **Both players must use the same disc and matching core build** (ABI/state mismatch stops loudly; runtime divergence stops loudly on the RAM hash check).
+- **Cross-platform `KMGL` LAN lockstep:** Deterministic 2-player UDP input lockstep (`KMGL`, auto-scoped by 6-char GameCube disc ID + core/options fingerprint) with memory-card transfer and periodic 24 MiB guest-RAM hash checks across Linux, Windows, and Android. **Both players must use the same disc and matching core build.** A mismatch stops the connection before memory-card transfer.
 - **Android arm64 single-image loader:** Caches `dlopen` handles across multi-REL aliases (saving 100–200 MiB RAM vs. duplicate `memfd` mappings) and exports `kami_host_main` / `kami_android_renderer_loaded` via `android/CMakeLists.txt`.
 
 ---
@@ -108,6 +108,23 @@ python3 -IB scripts/kami.py --work "$WORK" --stage "$APP/Kami-No-Shinden"
 - **Replay & scripts:** `KAMI_PAD_RECORD`, `KAMI_PAD_REPLAY`, `KAMI_PAD_SCRIPT`
 - **Tracing & dumps:** `KAMI_DUMP_RAM`, `KAMI_WATCH_PC`, `KAMI_TRACE_{PAD,MC,ARAM,AI,IRQ,PIMASK,VI,FIN,IPL,FONT,VEC,SLICE,PERF}`, `KAMI_THREADS`, `KAMI_AUDIO_DUMP`, `KAMI_FRAME_LOG`
 - **Performance & sync toggles:** `KAMI_DET_SYNC`, `KAMI_EFB_PEEK`, `KAMI_PLACE`, `KAMI_HUGETEXT`, `KAMI_HUGERAM`
+
+### Matching a core across platforms
+
+Each port builder calls `scripts/kami_core_id.py` on a separate copy of each
+translation tree after the paired-single pass. It embeds a build ID in
+`module.c`. The ID covers staged source and headers, ordered units, compiler
+flags from the lift plan, optimization level, paired-single mode and memory
+mode. File paths relative to the tree are stable across machines. Line
+endings and the placement of cold functions in a separate section do not
+change the ID.
+
+Before the host sends a memory card, KMGL compares the build IDs, loaded
+function ranges and hashes, module versions and scene placements. Native
+addresses and executable file formats can differ. This compatibility
+check does not authenticate players. Older cores without an ID still work offline.
+Rebuild them from the original portable sources with an updated builder
+before choosing LAN. Both players should use the same build settings.
 
 **Optional retrace waits.** A port can pass `--retrace-wait PC` to identify a
 loop that waits for the difference between a VI counter and a saved count
