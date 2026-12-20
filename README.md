@@ -25,7 +25,7 @@
 | Shadow the Hedgehog (`GUPE8P`) | Harvest Moon: A Wonderful Life (`GYWEE9`) | Beyblade VForce (`GBTE70`) |
 | :---: | :---: | :---: |
 | <a href="https://github.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp"><img src="https://raw.githubusercontent.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp/main/docs/screenshots/westopolis.jpg" alt="Shadow the Hedgehog running on kami-gc" width="275"></a> | <a href="https://github.com/thebabyhippo303/Harvest-Moon-AWL-GC-RECOMP"><img src="https://raw.githubusercontent.com/thebabyhippo303/Harvest-Moon-AWL-GC-RECOMP/main/docs/screenshots/farm-morning.png" alt="Harvest Moon: A Wonderful Life running natively" width="275"></a> | <a href="https://github.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template"><img src="https://raw.githubusercontent.com/thebabyhippo303/Beyblade-GC-Ember1.1-Template/main/docs/screenshots/battle.png" alt="Beyblade VForce running natively" width="275"></a> |
-| **`main.dol` (34,454 funcs)** · Pinned to `8694df3` (`04e9eb6`; `360/360` `KMGL` LAN hashes) | **`main.dol` + 3 REL placements** · Pinned to `8694df3` (RP5 B2: `48% CPU` / `209%` max) | **`main.dol` + `menu.rel` + `battle.rel`** · Pinned to `8694df3` (`963169d`, `-9,876` lines deleted) |
+| **`main.dol` (34,454 funcs)** · Pinned to `dc3b262` (`9a24c25`; RP5 B2 `+50–75%`, `360/360` LAN hashes) | **`main.dol` + 3 REL placements** · Pinned to `dc3b262` (`4606c17`; RP5 B2: `48% CPU` / `209%` max) | **`main.dol` + `menu.rel` + `battle.rel`** · Pinned to `dc3b262` (`30f004a`, `-9,876` lines deleted) |
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/thebabyhippo303/Shadow-The-Hedgehog-Gamecube-recomp/main/docs/screenshots/windows-sonic.png" alt="Shadow the Hedgehog Windows 11 x64 kami-gc.exe live screenshot" width="520"><br>
@@ -151,7 +151,7 @@ Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-ima
 ## Tests & Source Gate
 
 ```bash
-ctest --test-dir build --output-on-failure   # hashi_gc_dev + disc_table + retrace_wait + gx_preload contract tests
+ctest --test-dir build --output-on-failure   # hashi_gc_dev + disc_table + retrace_wait + gx_preload + KMGL build-ID contract tests
 scripts/gate.sh                               # source cleanliness & cross-port rules
 ```
 
