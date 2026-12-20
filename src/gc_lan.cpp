@@ -54,7 +54,7 @@ double now_s() {
 struct Writer {
     std::vector<uint8_t> b;
     Writer(uint8_t type, uint32_t session) {
-        b = {'S', 'B', 'K', 'L', kVersion, type};
+        b = {'K', 'M', 'G', 'L', kVersion, type};
         u32(session);
     }
     void u8(uint8_t v) { b.push_back(v); }

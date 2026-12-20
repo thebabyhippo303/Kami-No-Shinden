@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 # 1. No game-specific symbols, disc IDs, or legacy port prefixes in src/ or android/
-if grep -rnE '\b(BEY_|beyblade-gc|hm-gc|shadow-gc|BEYL|bey_host_main|bey_android_renderer_loaded|GBTE70|GYWEE9|GUPE8P|Beyblade VForce)\b' src/ android/ CMakeLists.txt; then
+if grep -rnE "\b(BEY_|beyblade-gc|hm-gc|shadow-gc|BEYL|SBKL|bey_host_main|bey_android_renderer_loaded|GBTE70|GYWEE9|GUPE8P|Beyblade VForce)\b|'S', 'B', 'K', 'L'" src/ android/ CMakeLists.txt; then
   echo "gate: FAIL: game-specific identifier found in shared host" >&2
   exit 1
 fi
