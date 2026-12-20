@@ -4519,6 +4519,8 @@ u8* setup(void* lib, NimbusCPU* c, uintptr_t fixed_ram, u32 ram_size, std::strin
 
 // Settings every core needs, whatever module it holds.
 void wire_core_common(Machine& m, Core& c) {
+    // REL images in one library have independent, prefixed VMEM slots.
+    if (auto** vp = static_cast<u8**>(csym(c, "sagas_vmem"))) *vp = m.vmem;
     if (int* fp_fast = reinterpret_cast<int*>(csym(c, "sagas_fp_fast"))) *fp_fast = 1;
     if (auto set_fp = reinterpret_cast<void (*)(int)>(csym(c, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
     using ScHleFn = int (*)(NimbusCPU*, u32);
@@ -4557,7 +4559,7 @@ void wire_core_gx(Machine& m, Core& c) {
     if (!cs || !ct || !lift_slot || !gp_direct || !c.gp_buf || !c.gp_n || !c.tail_n || !c.draw_open || !c.draw_raw ||
         !c.last_slot || !c.tail_thread || !c.scopes)
         die("lifted core is missing Direct GX symbols (expected a gx_profile lift): " + c.path);
-    if (cap && *cap != kGpBufBytes) die("lifted core has an unexpected gather buffer size: " + c.path);
+    if ((fm::base && !cap) || (cap && *cap != kGpBufBytes)) die("lifted core has an unexpected gather buffer size: " + c.path);
     *cs = m.eop.gx_stream();
     *ct = m.eop.gx_api();
     if (auto cur = reinterpret_cast<const volatile u32**>(csym(c, "nimbus_gx_curthread")))
@@ -4572,7 +4574,11 @@ void wire_core_gx(Machine& m, Core& c) {
 // host's lift callback reads that core's buffer from now on.
 void use_core_gx(Machine& m, size_t next) {
     Core& to = m.cores[next];
-    if (!to.has_gx) return; // the gather state stays with its current owner
+    if (!to.has_gx) {
+        // Keep the pending bytes with their owner. This image has no direct path.
+        if (fm::base) fm::gp_direct = nullptr;
+        return;
+    }
     if (next != m.active_core) {
         const Core& from = m.cores[m.active_core];
         const u32 n = *from.gp_n;
@@ -4591,6 +4597,14 @@ void use_core_gx(Machine& m, size_t next) {
     m.gp_n = to.gp_n;
     m.gx_draw_open = to.draw_open;
     m.gx_draw_raw = to.draw_raw;
+    // A trapped store must append to the same buffer the active lift will
+    // consume. Also bind on initial entry and after a save-state restore.
+    if (fm::base && fm::gp_direct != to.gp_direct) {
+        fm::gp_buf = to.gp_buf;
+        fm::gp_n = to.gp_n;
+        fm::gp_cap = kGpBufBytes; // checked in wire_core_gx
+        fm::gp_direct = to.gp_direct;
+    }
 }
 
 // Which core runs guest code at pc: the main executable's text, or a REL
@@ -4762,7 +4776,6 @@ int main(int argc, char** argv) {
         m.vmem_owned.assign(kVmemSize, 0);
         m.vmem = m.vmem_owned.data();
     }
-    if (auto** vp = reinterpret_cast<u8**>(dlsym(m.core_lib, "sagas_vmem"))) *vp = m.vmem;
     std::free(m.cpu.ram);
     m.cpu.ram = static_cast<u8*>(mapped);
     m.ram = m.cpu.ram;
@@ -4773,12 +4786,6 @@ int main(int argc, char** argv) {
     // status-result bookkeeping on the fast path, the in-place PPCSync
     // handler, and the same fixed guest-RAM window.
     for (Core& c : m.cores) wire_core_common(m, c);
-    if (fm::base) { // the fastmem handler appends gather-pipe stores to the main core's buffer
-        fm::gp_buf = static_cast<u8*>(dlsym(m.core_lib, "sagas_gp_buf"));
-        fm::gp_n = static_cast<u32*>(dlsym(m.core_lib, "sagas_gp_n"));
-        fm::gp_direct = static_cast<int*>(dlsym(m.core_lib, "sagas_gp_direct"));
-        if (const unsigned* cap = static_cast<const unsigned*>(dlsym(m.core_lib, "sagas_gp_cap"))) fm::gp_cap = *cap;
-    }
     // The core's code onto 2 MiB pages, hottest code (the dispatcher) first.
     if (void* hot = dlsym(m.core_lib, "sagas_dispatch")) hugetext(uintptr_t(hot));
 
