@@ -149,7 +149,9 @@ struct Options {
     std::string eop;       // Eye of Providence library (required, no fallback)
     std::string eop_dir;   // session output directory
     std::string texture_pack; // optional extracted HD texture pack folder
+    std::string shader_seed;  // optional folder (or initial_pipeline_cache.db path) for SAGAS_RESOURCES
     double target_fps = 0.0;  // optional native game FPS (e.g. 30 or 60) for HUD/renderer
+    bool no_loading_screen = false; // skip EoP pre-boot loading screen wait (SAGAS_LOADING=0)
     std::string save_dir;  // memory-card images live here
     std::string mc_a;      // explicit card A image (created if missing)
     u64 frames = 0;        // stop after N video fields (0 = run until window closes)
@@ -189,6 +191,8 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
         else if (a == "--texture-pack") o.texture_pack = need("--texture-pack");
+        else if (a == "--shader-seed" || a == "--shader-seed-dir") o.shader_seed = need(a.c_str());
+        else if (a == "--no-loading-screen") o.no_loading_screen = true;
         else if (a == "--target-fps") {
             o.target_fps = std::strtod(need("--target-fps").c_str(), nullptr);
             if (!(o.target_fps >= 15.0 && o.target_fps <= 240.0))
@@ -218,6 +222,8 @@ Options parse_options(int argc, char** argv) {
                 "kami-gc --core MODULE.so --disc GAME.iso --eop LIBSAGAS.so [options]\n"
                 "  --eop-dir DIR     EoP session output directory (default eop-session)\n"
                 "  --texture-pack DIR  extracted HD texture pack directory for Eye of Providence\n"
+                "  --shader-seed DIR   directory containing initial_pipeline_cache.db for pre-boot shader warmup\n"
+                "  --no-loading-screen skip Eye of Providence pre-boot loading screen wait (SAGAS_LOADING=0)\n"
                 "  --target-fps FPS  game's native frame rate for HUD/renderer telemetry (e.g. 30 or 60)\n"
                 "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
                 "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
@@ -325,10 +331,30 @@ void set_host_env(const char* key, const std::string& val) {
 #endif
 }
 
+static std::string normalize_shader_seed_dir(std::string p) {
+    const std::string suffix = "initial_pipeline_cache.db";
+    if (p == suffix) return ".";
+    if (p.size() > suffix.size() && p.compare(p.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        const char sep = p[p.size() - suffix.size() - 1];
+        if (sep == '/' || sep == '\\') {
+            p.erase(p.size() - suffix.size() - 1);
+            return p.empty() ? std::string("/") : p;
+        }
+    }
+    return p;
+}
+
 class EopSession {
   public:
-    bool open(const std::string& lib_path, const uint8_t* ram, uint32_t ram_bytes,
-              const std::string& output_dir, const std::string& texture_pack = "", double target_fps = 0.0) {
+    bool begin_loading(const std::string& lib_path, const std::string& output_dir, const std::string& game_id = "",
+                       const std::string& texture_pack = "", double target_fps = 0.0,
+                       const std::string& shader_seed = "") {
+        output_dir_ = output_dir;
+        game_id_ = game_id;
+        texture_pack_ = texture_pack;
+        target_fps_ = target_fps;
+        if (!game_id.empty()) set_host_env("NIMBUS_GAME_ID", game_id);
+        if (!shader_seed.empty()) set_host_env("SAGAS_RESOURCES", normalize_shader_seed_dir(shader_seed));
         if (!texture_pack.empty()) {
             set_host_env("GC_TEX_PACK", texture_pack);
             set_host_env("SAGAS_TEX_PACK", texture_pack);
@@ -351,6 +377,7 @@ class EopSession {
         }
         graphics_open_ = sym<void* (*)(const void*, unsigned, const char*, const char*)>(lib_, "sagas_gx_graphics_open");
         loading_wait_ = sym<int (*)(void*)>(lib_, "sagas_gx_loading_wait");
+        loading_progress_ = reinterpret_cast<void (*)(void*, const char*, double)>(dlsym(lib_, "sagas_gx_loading_progress"));
         closed_ = sym<int (*)(void*)>(lib_, "sagas_gx_graphics_closed");
         close_ = sym<void (*)(void*)>(lib_, "sagas_gx_graphics_close");
         stream_write_ = sym<void (*)(void*, const void*, unsigned)>(lib_, "sagas_gx_stream_write");
@@ -378,15 +405,52 @@ class EopSession {
         set_texture_pack_ = reinterpret_cast<void (*)(void*, const char*)>(dlsym(lib_, "sagas_gx_set_texture_pack"));
         set_target_fps_ = reinterpret_cast<void (*)(void*, double)>(dlsym(lib_, "sagas_gx_graphics_target_fps"));
         if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(nullptr, texture_pack.c_str());
+
+        two_phase_ = (attach_ram_ != nullptr);
+        if (two_phase_) {
+            gx_ = graphics_open_(nullptr, 0, output_dir.c_str(), "vulkan");
+            if (!gx_) {
+                std::fprintf(stderr, "kami-gc: Eye of Providence could not open a graphics session\n");
+                return false;
+            }
+            if (!game_id.empty()) set_game_id(game_id);
+            if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(gx_, texture_pack.c_str());
+            if (set_target_fps_ && target_fps > 0.0) set_target_fps_(gx_, target_fps);
+            loading_started_at_ = std::chrono::steady_clock::now();
+            loading_progress("Loading game core...", 0.25);
+        }
+        return true;
+    }
+
+    void loading_progress(const char* label, double fraction) {
+        if (loading_progress_ && gx_) loading_progress_(gx_, label, fraction);
+    }
+
+    bool finish_loading(const uint8_t* ram, uint32_t ram_bytes, bool interactive_floor = true) {
         ram_ = ram;
         ram_bytes_ = ram_bytes;
-        gx_ = graphics_open_(ram, ram_bytes, output_dir.c_str(), "vulkan");
-        if (!gx_) {
-            std::fprintf(stderr, "kami-gc: Eye of Providence could not open a graphics session\n");
-            return false;
+        if (!two_phase_) {
+            gx_ = graphics_open_(ram, ram_bytes, output_dir_.c_str(), "vulkan");
+            if (!gx_) {
+                std::fprintf(stderr, "kami-gc: Eye of Providence could not open a graphics session\n");
+                return false;
+            }
+            if (!game_id_.empty()) set_game_id(game_id_);
+            if (set_texture_pack_ && !texture_pack_.empty()) set_texture_pack_(gx_, texture_pack_.c_str());
+            if (set_target_fps_ && target_fps_ > 0.0) set_target_fps_(gx_, target_fps_);
+        } else {
+            attach_ram_(gx_, ram, ram_bytes);
+            loading_progress("Starting game...", 0.96);
+            const char* off = std::getenv("SAGAS_LOADING");
+            const bool hidden = off && off[0] == '0';
+            if (interactive_floor && !hidden) {
+                const auto floor_ms = std::chrono::milliseconds(texture_pack_.empty() ? 650 : 180);
+                while (std::chrono::steady_clock::now() - loading_started_at_ < floor_ms) {
+                    if (closed_ && closed_(gx_) != 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                }
+            }
         }
-        if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(gx_, texture_pack.c_str());
-        if (set_target_fps_ && target_fps > 0.0) set_target_fps_(gx_, target_fps);
         if (!loading_wait_(gx_)) {
             std::fprintf(stderr, "kami-gc: Eye of Providence session closed during initialisation\n");
             return false;
@@ -421,6 +485,13 @@ class EopSession {
             set_sync(gx_, &EopSession::token_cb, &EopSession::finish_cb, this);
         }
         return true;
+    }
+
+    bool open(const std::string& lib_path, const uint8_t* ram, uint32_t ram_bytes,
+              const std::string& output_dir, const std::string& texture_pack = "", double target_fps = 0.0,
+              const std::string& shader_seed = "", const std::string& game_id = "") {
+        return begin_loading(lib_path, output_dir, game_id, texture_pack, target_fps, shader_seed) &&
+               finish_loading(ram, ram_bytes, false);
     }
     const tnrp::NimbusGxApi* gx_api() const { return gxapi_; }
     tnrp::NimbusGxStream* gx_stream() const { return stream_; }
@@ -731,9 +802,14 @@ class EopSession {
     SagasControlsHead* (*controls_)(void*) = nullptr;
     unsigned controls_size_ = 0;
     void (*stream_reset_)(void*) = nullptr;
+    void (*loading_progress_)(void*, const char*, double) = nullptr;
     void (*attach_ram_)(void*, const void*, unsigned) = nullptr;
     void (*set_texture_pack_)(void*, const char*) = nullptr;
     void (*set_target_fps_)(void*, double) = nullptr;
+    bool two_phase_ = false;
+    std::string output_dir_, game_id_, texture_pack_;
+    double target_fps_ = 0.0;
+    std::chrono::steady_clock::time_point loading_started_at_{};
     bool restoring_preload_ = false;
     const uint8_t* ram_ = nullptr;
     uint32_t ram_bytes_ = 0;
@@ -4977,6 +5053,16 @@ int main(int argc, char** argv) {
     std::free(m.cpu.ram);
     m.cpu.ram = static_cast<u8*>(mapped);
     m.ram = m.cpu.ram;
+
+    if (opt.no_loading_screen) set_host_env("SAGAS_LOADING", "0");
+    const bool early_eop = !opt.lan_host && !opt.lan_join;
+    if (early_eop) {
+        ensure_dir(opt.eop_dir);
+        if (!m.eop.begin_loading(opt.eop, opt.eop_dir, m.disc.game_id(), opt.texture_pack, opt.target_fps, opt.shader_seed))
+            die("Eye of Providence session failed to open (this port has no other renderer)");
+        m.eop.loading_progress("Preparing guest memory & native code...", 0.45);
+    }
+
     std::memset(m.ram, 0, kRamSize);
     hugeram(m.ram, kRamSize);
 
@@ -4987,6 +5073,7 @@ int main(int argc, char** argv) {
     // The core's code onto 2 MiB pages, hottest code (the dispatcher) first.
     if (void* hot = dlsym(m.core_lib, "sagas_dispatch")) hugetext(uintptr_t(hot));
 
+    if (early_eop) m.eop.loading_progress("Loading GameCube disc executable...", 0.72);
     if (!m.disc.load_dol_into(m.ram, error)) die(error.c_str());
     if (!opt.idle.empty()) { // the game profile's idle loop, checked against the DOL's own code
         const size_t c = opt.idle.find(':');
@@ -5124,6 +5211,7 @@ int main(int argc, char** argv) {
         m.lan = &lan;
         m.lan_on = true;
     }
+    if (early_eop) m.eop.loading_progress("Loading memory card...", 0.88);
     m.card_path = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
     card_load(m, m.card_path);
     std::fprintf(stderr, "kami-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
@@ -5156,7 +5244,12 @@ int main(int argc, char** argv) {
     // Eye of Providence is the renderer. No fallback: a failure here is
     // fatal by design.
     ensure_dir(opt.eop_dir);
-    if (!m.eop.open(opt.eop, m.ram, kRamSize, opt.eop_dir, opt.texture_pack, opt.target_fps))
+    if (!early_eop) {
+        if (!m.eop.begin_loading(opt.eop, opt.eop_dir, m.disc.game_id(), opt.texture_pack, opt.target_fps, opt.shader_seed))
+            die("Eye of Providence session failed to open (this port has no other renderer)");
+    }
+    const bool interactive_loading = early_eop && !opt.uncapped && opt.frames == 0 && opt.max_seconds == 0 && !opt.no_loading_screen;
+    if (!m.eop.finish_loading(m.ram, kRamSize, interactive_loading))
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_game_id(m.disc.game_id());
     if (m.lan) {
