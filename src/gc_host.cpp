@@ -71,6 +71,10 @@
 #include "gc_disc.h"
 #include "gc_lan.h"
 #include "core_identity.h"
+#include "si_report.h"
+#ifdef _WIN32
+#include <cwchar>
+#endif
 #include "os.h"
 #if defined(__ANDROID__)
 #include <android/dlext.h>
@@ -144,6 +148,8 @@ struct Options {
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
     std::string eop_dir;   // session output directory
+    std::string texture_pack; // optional extracted HD texture pack folder
+    double target_fps = 0.0;  // optional native game FPS (e.g. 30 or 60) for HUD/renderer
     std::string save_dir;  // memory-card images live here
     std::string mc_a;      // explicit card A image (created if missing)
     u64 frames = 0;        // stop after N video fields (0 = run until window closes)
@@ -182,6 +188,12 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--disc") o.disc = need("--disc");
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
+        else if (a == "--texture-pack") o.texture_pack = need("--texture-pack");
+        else if (a == "--target-fps") {
+            o.target_fps = std::strtod(need("--target-fps").c_str(), nullptr);
+            if (!(o.target_fps >= 15.0 && o.target_fps <= 240.0))
+                die("--target-fps expects a frame rate between 15 and 240 (e.g. 30 or 60)");
+        }
         else if (a == "--save-dir") o.save_dir = need("--save-dir");
         else if (a == "--card-a") o.mc_a = need("--card-a");
         else if (a == "--frames") o.frames = std::strtoull(need("--frames").c_str(), nullptr, 10);
@@ -205,6 +217,8 @@ Options parse_options(int argc, char** argv) {
             std::printf(
                 "kami-gc --core MODULE.so --disc GAME.iso --eop LIBSAGAS.so [options]\n"
                 "  --eop-dir DIR     EoP session output directory (default eop-session)\n"
+                "  --texture-pack DIR  extracted HD texture pack directory for Eye of Providence\n"
+                "  --target-fps FPS  game's native frame rate for HUD/renderer telemetry (e.g. 30 or 60)\n"
                 "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
                 "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
                 "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
@@ -303,10 +317,29 @@ inline bool bp_is_action(u32 r) {
            r == 0xFEu;
 }
 
+void set_host_env(const char* key, const std::string& val) {
+#ifdef _WIN32
+    _putenv_s(key, val.c_str());
+#else
+    setenv(key, val.c_str(), 1);
+#endif
+}
+
 class EopSession {
   public:
     bool open(const std::string& lib_path, const uint8_t* ram, uint32_t ram_bytes,
-              const std::string& output_dir) {
+              const std::string& output_dir, const std::string& texture_pack = "", double target_fps = 0.0) {
+        if (!texture_pack.empty()) {
+            set_host_env("GC_TEX_PACK", texture_pack);
+            set_host_env("SAGAS_TEX_PACK", texture_pack);
+            set_host_env("SAGAS_TEXTURE_PACK", texture_pack);
+        }
+        if (target_fps > 0.0) {
+            char fbuf[32];
+            std::snprintf(fbuf, sizeof fbuf, "%.6g", target_fps);
+            set_host_env("EOP_TARGET_FPS", fbuf);
+            set_host_env("NIMBUS_TARGET_FPS", fbuf);
+        }
         lib_ = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #if defined(__ANDROID__)
         if (lib_) kami_android_renderer_loaded(lib_path.c_str());   // android_main.cpp: the drawing surface's state so far
@@ -342,6 +375,9 @@ class EopSession {
             controls_size_ = sz_fn();
         stream_reset_ = reinterpret_cast<void (*)(void*)>(dlsym(lib_, "sagas_gx_stream_reset"));
         attach_ram_ = reinterpret_cast<decltype(attach_ram_)>(dlsym(lib_, "sagas_gx_graphics_attach_ram"));
+        set_texture_pack_ = reinterpret_cast<void (*)(void*, const char*)>(dlsym(lib_, "sagas_gx_set_texture_pack"));
+        set_target_fps_ = reinterpret_cast<void (*)(void*, double)>(dlsym(lib_, "sagas_gx_graphics_target_fps"));
+        if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(nullptr, texture_pack.c_str());
         ram_ = ram;
         ram_bytes_ = ram_bytes;
         gx_ = graphics_open_(ram, ram_bytes, output_dir.c_str(), "vulkan");
@@ -349,6 +385,8 @@ class EopSession {
             std::fprintf(stderr, "kami-gc: Eye of Providence could not open a graphics session\n");
             return false;
         }
+        if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(gx_, texture_pack.c_str());
+        if (set_target_fps_ && target_fps > 0.0) set_target_fps_(gx_, target_fps);
         if (!loading_wait_(gx_)) {
             std::fprintf(stderr, "kami-gc: Eye of Providence session closed during initialisation\n");
             return false;
@@ -694,6 +732,8 @@ class EopSession {
     unsigned controls_size_ = 0;
     void (*stream_reset_)(void*) = nullptr;
     void (*attach_ram_)(void*, const void*, unsigned) = nullptr;
+    void (*set_texture_pack_)(void*, const char*) = nullptr;
+    void (*set_target_fps_)(void*, double) = nullptr;
     bool restoring_preload_ = false;
     const uint8_t* ram_ = nullptr;
     uint32_t ram_bytes_ = 0;
@@ -714,11 +754,11 @@ struct PadState {
     uint32_t l = 0, r = 0; // analogue triggers 0..255
 };
 
-// GameCube pad buttons (SI pad report layout, two bytes).
-constexpr u32 kPadA = 0x0100, kPadB = 0x0200, kPadX = 0x0400, kPadY = 0x0800;
-constexpr u32 kPadStart = 0x1000, kPadL = 0x0040, kPadR = 0x0080;
-constexpr u32 kPadUp = 0x0008, kPadDown = 0x0004, kPadLeft = 0x0002, kPadRight = 0x0001;
-constexpr u32 kPadZ = 0x0020;
+// GameCube pad buttons (standard mode-3 SI pad report layout, two bytes).
+constexpr u32 kPadA = kami::kSiPadA, kPadB = kami::kSiPadB, kPadX = kami::kSiPadX, kPadY = kami::kSiPadY;
+constexpr u32 kPadStart = kami::kSiPadStart, kPadL = kami::kSiPadL, kPadR = kami::kSiPadR;
+constexpr u32 kPadUp = kami::kSiPadUp, kPadDown = kami::kSiPadDown, kPadLeft = kami::kSiPadLeft, kPadRight = kami::kSiPadRight;
+constexpr u32 kPadZ = kami::kSiPadZ;
 
 // One lifted module: the main executable, or a REL module linked at the
 // base (and BSS) it was lifted for. Each core has its own copy of the
@@ -2024,18 +2064,9 @@ PadState current_pad(const Machine& m, int ch) {
     return pad;
 }
 
-void si_fill_pad_report(Machine& m, int ch, uint8_t* dst) {
-    PadState pad = current_pad(m, ch);
-    auto stick = [](int32_t v) { return uint8_t(std::clamp(v, -128, 127) + 128); };
-    dst[0] = 0x09; dst[1] = 0x00; dst[2] = 0x00;
-    dst[3] = uint8_t((pad.buttons >> 8) & 0xFF);
-    dst[4] = uint8_t(pad.buttons & 0xFF);
-    dst[5] = stick(pad.x);
-    dst[6] = stick(pad.y);
-    dst[7] = stick(pad.cx);
-    dst[8] = stick(pad.cy);
-    dst[9] = uint8_t(std::clamp<int32_t>(pad.l, 0, 255));
-    dst[10] = uint8_t(std::clamp<int32_t>(pad.r, 0, 255));
+void si_fill_pad_report(Machine& m, int ch, uint8_t dst[8]) {
+    const PadState pad = current_pad(m, ch);
+    kami::si_pack_mode3_bytes(pad.buttons, pad.x, pad.y, pad.cx, pad.cy, pad.l, pad.r, dst);
 }
 
 bool si_pad_present(const Machine& m, int ch) {
@@ -2072,9 +2103,9 @@ void si_transfer(Machine& m) {
     } else if (cmd == 0x00 || cmd == 0xFF) {
         set_buf(0, 0x09); set_buf(1, 0x00); set_buf(2, 0x00);
     } else if (cmd == 0x40) {
-        uint8_t report[11];
+        uint8_t report[8];
         si_fill_pad_report(m, int(ch), report);
-        for (int i = 0; i < 11; ++i) set_buf(i, report[i]);
+        for (int i = 0; i < 8; ++i) set_buf(i, report[i]);
     } else if (cmd == 0x41 || cmd == 0x42) {
         static const uint8_t origin[10] = {0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1F, 0x1F, 0, 0};
         for (int i = 0; i < 10; ++i) set_buf(i, origin[i]);
@@ -2148,15 +2179,8 @@ void si_poll(Machine& m) {
                 }
             }
         }
-        auto axis = [](int32_t v) { return u32(std::clamp(v, -128, 127) + 128); }; // 0x80 = centre
-        // Buttons in the high half (Left 1, Right 2, Down 4, Up 8, Z 0x10,
-        // R 0x20, L 0x40, A 0x100, B 0x200, X 0x400, Y 0x800, Start 0x1000)
-        // plus 0x80 (the pad reports with its origin). Stick Y up = larger,
-        // and the renderer's pad already uses +Y = up (checked in the window:
-        // Up walks the blader up the BBA hall).
-        const u32 hi = ((u32(pad.buttons) & 0x1F7Fu) | 0x0080u) << 16 | axis(pad.x) << 8 | axis(pad.y);
-        const u32 lo = axis(pad.cx) << 24 | axis(pad.cy) << 16 |
-                       u32(std::clamp<int32_t>(pad.l, 0, 255)) << 8 | u32(std::clamp<int32_t>(pad.r, 0, 255));
+        u32 hi = 0, lo = 0;
+        kami::si_pack_mode3_words(pad.buttons, pad.x, pad.y, pad.cx, pad.cy, pad.l, pad.r, hi, lo);
         m.mmio[(0x6404 + ch * 12) / 2] = u16(hi >> 16);
         m.mmio[(0x6406 + ch * 12) / 2] = u16(hi);
         m.mmio[(0x6408 + ch * 12) / 2] = u16(lo >> 16);
@@ -4459,17 +4483,115 @@ void pe_text(void* lib) {
 // views of two page-file sections put into their pieces, and the core's fixed RAM window is one more view of the RAM
 // section. The other pieces stay reserved and inaccessible, so a device access faults into on_fault.
 // (VirtualAlloc2 and MapViewOfFile3: Windows 10 1803 and later.)
+constexpr uintptr_t kWinDefaultFastmemBase = 0x7fff0000ull;
+uintptr_t pre_reserved_base = 0;
+bool pre_reserved = false;
+
+void release_pre_reserved() {
+    if (pre_reserved) {
+        VirtualFree(reinterpret_cast<void*>(pre_reserved_base), 0, MEM_RELEASE);
+        pre_reserved = false;
+        pre_reserved_base = 0;
+    }
+}
+
+std::string describe_va_collision(uintptr_t start, size_t span, DWORD last_err) {
+    char buf[384];
+    MEMORY_BASIC_INFORMATION mbi{};
+    uintptr_t cur = start;
+    const uintptr_t end = start + span;
+    while (cur < end && VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof mbi) == sizeof mbi) {
+        if (mbi.State != MEM_FREE) {
+            std::snprintf(buf, sizeof buf,
+                          "fastmem: cannot reserve the 4 GiB guest window at 0x%llx (err=%lu; occupied at "
+                          "base=0x%llx alloc=0x%llx size=0x%llx state=0x%lx prot=0x%lx type=0x%lx)",
+                          (unsigned long long)start, (unsigned long)last_err,
+                          (unsigned long long)reinterpret_cast<uintptr_t>(mbi.BaseAddress),
+                          (unsigned long long)reinterpret_cast<uintptr_t>(mbi.AllocationBase),
+                          (unsigned long long)mbi.RegionSize, (unsigned long)mbi.State,
+                          (unsigned long)mbi.Protect, (unsigned long)mbi.Type);
+            return buf;
+        }
+        const uintptr_t nxt = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (nxt <= cur) break;
+        cur = nxt;
+    }
+    std::snprintf(buf, sizeof buf, "fastmem: cannot reserve the 4 GiB guest window at 0x%llx (err=%lu)",
+                  (unsigned long long)start, (unsigned long)last_err);
+    return buf;
+}
+
+// Reserve [0x7fff0000, 0x17fff0000) before heap growth or LoadLibrary(core.dll). On ~0.9% of Windows 11 cold boots,
+// kernel ASLR places the initial 1 MiB thread stack or default process heap inside that 4 GiB window before main();
+// when that happens (ERROR_INVALID_ADDRESS = 487), transparently relaunch up to 8 times with ASLR enabled before any
+// window, file, or socket is opened.
+void pre_reserve_windows(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) return;
+    using Alloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
+    HMODULE k = GetModuleHandleW(L"KernelBase.dll");
+    auto alloc2 = k ? reinterpret_cast<Alloc2>(reinterpret_cast<void*>(GetProcAddress(k, "VirtualAlloc2"))) : nullptr;
+    if (!alloc2) return;
+    PVOID p = alloc2(GetCurrentProcess(), reinterpret_cast<void*>(kWinDefaultFastmemBase), size_t(1) << 32,
+                     MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+    if (p == reinterpret_cast<void*>(kWinDefaultFastmemBase)) {
+        pre_reserved = true;
+        pre_reserved_base = kWinDefaultFastmemBase;
+        return;
+    }
+    const DWORD err = GetLastError();
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    const char* prev = std::getenv("KAMI_FASTMEM_TRY");
+    const int attempt = prev ? std::atoi(prev) : 0;
+    if (err == ERROR_INVALID_ADDRESS && attempt >= 0 && attempt < 8) {
+        char nbuf[16];
+        std::snprintf(nbuf, sizeof nbuf, "%d", attempt + 1);
+        _putenv_s("KAMI_FASTMEM_TRY", nbuf);
+        wchar_t exe[32768];
+        const DWORD elen = GetModuleFileNameW(nullptr, exe, DWORD(sizeof(exe) / sizeof(exe[0])));
+        const wchar_t* raw_cmd = GetCommandLineW();
+        if (elen > 0 && elen < sizeof(exe) / sizeof(exe[0]) && raw_cmd) {
+            std::vector<wchar_t> cmd(raw_cmd, raw_cmd + std::wcslen(raw_cmd) + 1);
+            STARTUPINFOW si{};
+            si.cb = sizeof si;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                DWORD code = 2;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                _Exit(int(code));
+            }
+        }
+    }
+}
+
 void* map_windows(uintptr_t fixed_ram, u32 ram_size, std::string& error) {
     using Alloc2 = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
     using View3 = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
     HMODULE k = GetModuleHandleW(L"KernelBase.dll");
     auto alloc2 = reinterpret_cast<Alloc2>(reinterpret_cast<void*>(GetProcAddress(k, "VirtualAlloc2")));
     auto view3 = reinterpret_cast<View3>(reinterpret_cast<void*>(GetProcAddress(k, "MapViewOfFile3")));
-    if (!alloc2 || !view3) { error = "fastmem: this Windows has no placeholder mappings (Windows 10 1803 or later)"; return nullptr; }
+    if (!alloc2 || !view3) {
+        release_pre_reserved();
+        error = "fastmem: this Windows has no placeholder mappings (Windows 10 1803 or later)";
+        return nullptr;
+    }
     HANDLE self = GetCurrentProcess();
-    if (alloc2(self, reinterpret_cast<void*>(base), size_t(1) << 32, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-               nullptr, 0) != reinterpret_cast<void*>(base)) {
-        error = "fastmem: cannot reserve the 4 GiB guest window"; return nullptr;
+    if (pre_reserved && base == pre_reserved_base) {
+        pre_reserved = false;
+        pre_reserved_base = 0;
+    } else {
+        release_pre_reserved();
+        PVOID p = alloc2(self, reinterpret_cast<void*>(base), size_t(1) << 32, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                         PAGE_NOACCESS, nullptr, 0);
+        if (p != reinterpret_cast<void*>(base)) {
+            const DWORD err = GetLastError();
+            if (p) VirtualFree(p, 0, MEM_RELEASE);
+            error = describe_va_collision(base, size_t(1) << 32, err);
+            return nullptr;
+        }
     }
     const u64 cut[] = {ram_size, kVmemBase, u64(kVmemBase) + kVmemSize, 0x80000000ull + ram_size, 0xC0000000ull,
                        0xC0000000ull + ram_size};
@@ -4771,6 +4893,9 @@ int host_service(NimbusCPU* c) {
 void strand_body() { g_run_loop(); }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    fm::pre_reserve_windows(argc, argv);
+#endif
     Options opt = parse_options(argc, argv);
     Machine m;
     make_ipl_font_block(m.ipl_font);
@@ -4837,6 +4962,7 @@ int main(int argc, char** argv) {
         m.vmem = reinterpret_cast<u8*>(fm::base + kVmemBase);
     } else {
 #ifdef _WIN32
+        fm::release_pre_reserved();
         mapped = VirtualAlloc(reinterpret_cast<void*>(uintptr_t(*fixed_base)), m.cpu.ram_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (mapped != reinterpret_cast<void*>(uintptr_t(*fixed_base)))
 #else
@@ -5030,7 +5156,7 @@ int main(int argc, char** argv) {
     // Eye of Providence is the renderer. No fallback: a failure here is
     // fatal by design.
     ensure_dir(opt.eop_dir);
-    if (!m.eop.open(opt.eop, m.ram, kRamSize, opt.eop_dir))
+    if (!m.eop.open(opt.eop, m.ram, kRamSize, opt.eop_dir, opt.texture_pack, opt.target_fps))
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_game_id(m.disc.game_id());
     if (m.lan) {
@@ -5399,8 +5525,9 @@ int main(int argc, char** argv) {
                     np.slot_count = 2;
                     m.eop.netplay_stats(np);
                 }
-                // Headroom: the speed the CPU thread could sustain unpaced.
-                if (st.cpu_busy > 0.01) m.eop.max_speed(st.speed / st.cpu_busy);
+                // Headroom: the speed the host + sync path could sustain with pacing sleep removed.
+                const double non_sleep = std::clamp(1.0 - (m.slept - last_slept) / dt, 0.0, 1.0);
+                if (non_sleep > 0.01) m.eop.max_speed(st.speed / non_sleep);
                 if (KENV("KAMI_TRACE_PERF"))
                     std::fprintf(stderr, "[perf] field=%llu rel=%u fps=%.1f vps=%.1f speed=%.3f cpu=%.2f gpuwait=%.2f idle=%.2f\n",
                                  (unsigned long long)m.fields, m.scene_rel,

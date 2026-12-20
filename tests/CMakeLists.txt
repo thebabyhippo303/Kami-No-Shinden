@@ -27,3 +27,7 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME build_id_generator COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_core_id.py")
 endif()
+
+add_executable(test_si_report si_report.cpp)
+target_include_directories(test_si_report PRIVATE ../src)
+add_test(NAME si_report COMMAND test_si_report)

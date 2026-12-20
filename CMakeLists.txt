@@ -29,7 +29,7 @@ add_executable(kami-gc
 target_include_directories(kami-gc PRIVATE src)
 if(WIN32)
   target_link_libraries(kami-gc PRIVATE kami_disc hashi_gc_dev hashi_gc_cheats ws2_32)
-  target_link_options(kami-gc PRIVATE -static)
+  target_link_options(kami-gc PRIVATE -static -Wl,--image-base,0x180000000 -Wl,--dynamicbase -Wl,--high-entropy-va)
 else()
   target_link_libraries(kami-gc PRIVATE kami_disc hashi_gc_dev hashi_gc_cheats dl pthread m)
 endif()
