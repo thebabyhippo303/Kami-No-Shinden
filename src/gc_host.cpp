@@ -1079,7 +1079,9 @@ struct Machine {
     // dsptask.c / dspproc.c / osdsp_task.c / JASAudioThread.cpp / JASDSPBuf.cpp).
     struct JAudio {
         u32 need = 0;                 // words still owed to the command being received (0: next mail is a count)
-        bool halt_cmd = false;        // the command came with count 0: "release halt" (two map words)
+        bool halt_cmd = false;        // the command came with count 0: "release halt"
+        bool grouped_halt = false;    // 2003 JAudio (0x1D20): count 0 sends 1 word (group<<16|mask16) for groups 0..3
+        u64 group_map = 0;            // accumulated 64-voice enable map across 16-voice groups 0..3
         std::vector<u32> cmd;
         u32 voices = 0, voice_buf = 0, render_tables = 0, adpcm_filters = 0, fx_buf = 0; // 0x81 setup
         u32 sub_frames = 0, sub_frame = 0, mixer_level = 0, out_left = 0, out_right = 0; // 0x82 sync frame
@@ -1696,7 +1698,9 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
                 const u32 a = m.rom_ucode_addr & 0x01FFFFFFu, n = m.rom_ucode_len;
                 if (u64(a) + n <= kRamSize)
                     for (u32 i = 0; i < n; ++i) h = (h ^ m.ram[a + i]) * 0x100000001b3ull;
-                const bool jaudio = n == 0x1CE0 && h == 0x598CD1528550A1E3ull;
+                const bool jaudio_v1 = (n == 0x1CE0 && h == 0x598CD1528550A1E3ull);
+                const bool jaudio_v2 = (n == 0x1D20 && h == 0x9B55E8CB17247F1Cull);  // JAudio 2003 (checked in Four Swords Adventures: 0x81/0x82/0xF355, 0x180 voice stride, 1-word grouped halt)
+                const bool jaudio = jaudio_v1 || jaudio_v2;
                 const bool ax = (n == 0x1F20 && h == 0x78B0D72937588197ull) || (n == 0x19E0 && h == 0x22F550C4A656EDE8ull) ||
                                 (n == 0x1EC0 && h == 0xDF45D3DC67675988ull) ||
                                 (n == 0x1F00 && h == 0x7708BDFA41638A48ull);  // AX library Apr 5 2004 (checked in Battalion Wars)
@@ -1704,6 +1708,7 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
                              jaudio ? "JAudio" : ax ? "AX" : "unrecognised");
                 if (!jaudio && !ax) m.loud_stop("unrecognised DSP microcode (its fnv above): no handler", n);
                 dsp_set_ucode(m, jaudio ? 4 : 3);
+                if (jaudio) m.jaudio.grouped_halt = jaudio_v2;
                 return;
             }
             m.rom_param = 0;
@@ -1744,7 +1749,7 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
         if (j.need == 0) {
             if (mail > 64) m.loud_stop("JAudio: command word count out of range", mail);
             j.halt_cmd = mail == 0;
-            j.need = mail ? mail : 2;
+            j.need = mail ? mail : (j.grouped_halt ? 1u : 2u);
             j.cmd.clear();
             return;
         }
@@ -1755,8 +1760,22 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
         // request callback (syncDSP / DspFinishWork) reads.
         auto reply = [&](u32 jmail, u64 delay) { m.schedule(EV_DSP_MAIL, m.now + delay, jmail); };
         if (j.halt_cmd) { // release halt: render the next sub-frame of the sync frame
-            if (!j.frame) return; // before the first sync frame (the audio thread not yet up)
-            jaudio_voices(m, (u64(j.cmd[0]) << 32) | j.cmd[1]); // the enable map: voice 0 in bit 63
+            if (j.grouped_halt) {
+                const u32 group = j.cmd[0] >> 16;
+                const u32 mask16 = j.cmd[0] & 0xFFFFu;
+                if (group >= 4) m.loud_stop("JAudio: grouped halt index out of range", j.cmd[0]);
+                const u32 shift = (3u - group) * 16u;
+                j.group_map = (j.group_map & ~(0xFFFFull << shift)) | (u64(mask16) << shift);
+                const u32 last_group = j.voices ? std::min<u32>(3u, (j.voices - 1u) / 16u) : 3u;
+                if (group < last_group) return;
+                const u64 map = j.group_map;
+                j.group_map = 0;
+                if (!j.frame) return;
+                jaudio_voices(m, map);
+            } else {
+                if (!j.frame) return; // before the first sync frame (the audio thread not yet up)
+                jaudio_voices(m, (u64(j.cmd[0]) << 32) | j.cmd[1]); // the enable map: voice 0 in bit 63
+            }
             reply(0xF355FF00u | (j.sub_frame & 0xFFu), 20000); // the microcode mails 0xFF00 | sub-frame index
             ++j.sub_frame;
             ++j.sub_frames_done;
