@@ -2104,12 +2104,14 @@ void vi_present(Machine& m) {
     if (m.eop.display_copies != m.copies_at_present) {
         m.copies_at_present = m.eop.display_copies;
         ++m.xfb_flips;
-        if (m.frame_log) { // field, monotonic ns at the present, REL image, draws in the picture
+        if (m.frame_log) { // field, monotonic ns at the present, REL image, draws in the picture,
+                           // movie (1: the game read a movie file in the last 120 fields, the same test as the clock setting)
             const auto now = std::chrono::steady_clock::now();
-            std::fprintf(m.frame_log, "%llu %lld %u %llu\n", (unsigned long long)m.fields,
+            const bool movie = m.movie_read_seen && m.fields <= m.movie_read_field + 120u;
+            std::fprintf(m.frame_log, "%llu %lld %u %llu %d\n", (unsigned long long)m.fields,
                          (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
                              now.time_since_epoch()).count(),
-                         m.scene_rel, (unsigned long long)(m.lift_draws - m.draws_at_present));
+                         m.scene_rel, (unsigned long long)(m.lift_draws - m.draws_at_present), movie ? 1 : 0);
             if (now - m.frame_log_flushed >= std::chrono::seconds(1)) { // a reader of a live run sees lines within a second
                 std::fflush(m.frame_log);
                 m.frame_log_flushed = now;
