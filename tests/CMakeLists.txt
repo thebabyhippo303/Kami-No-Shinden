@@ -39,3 +39,7 @@ add_test(NAME session_rec COMMAND test_session_rec)
 add_executable(test_profile_flush profile_flush.cpp)
 target_include_directories(test_profile_flush PRIVATE ../src)
 add_test(NAME profile_flush COMMAND test_profile_flush)
+
+add_executable(test_cadence cadence.cpp)
+target_include_directories(test_cadence PRIVATE ../src)
+add_test(NAME cadence COMMAND test_cadence)

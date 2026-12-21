@@ -72,6 +72,7 @@
 #include "gc_ax.h"
 #include "gc_disc.h"
 #include "gc_lan.h"
+#include "cadence.h"
 #include "core_identity.h"
 #include "si_report.h"
 #include "session_rec.h"
@@ -566,6 +567,10 @@ class EopSession {
     void max_speed(double speed) {
         if (max_speed_) max_speed_(gx_, speed);
     }
+    void set_target_fps(double fps) {
+        target_fps_ = fps;
+        if (set_target_fps_ && gx_) set_target_fps_(gx_, fps);
+    }
     // GXPeekZ: the renderer's latest depth snapshot at EFB (x, y); false when it has none.
     bool efb_peek_z(unsigned x, unsigned y, unsigned& z) { return efb_peek_z_ && gx_ && efb_peek_z_(gx_, x, y, &z) != 0; }
 
@@ -923,6 +928,9 @@ struct Machine {
     u64 xfb_flips = 0;           // game frames: presented fields with new draws
     u64 draws_at_present = 0;
     u64 copies_at_present = 0;
+    kami::CadenceTracker cadence;
+    double explicit_target_fps = 0.0;
+    double auto_target_fps = -1.0;
     u32 idle_pc = 0;             // the SDK idle loop's first instruction (0: profile gave none)
     s32 idle_sda = 0;            // its run-queue word, relative to r13
     u32 scene_rel = 0;           // the REL image last run (5 menus/hall, 4 battle; 0 none yet)
@@ -2104,6 +2112,13 @@ void vi_present(Machine& m) {
     if (m.eop.display_copies != m.copies_at_present) {
         m.copies_at_present = m.eop.display_copies;
         ++m.xfb_flips;
+        if (m.explicit_target_fps <= 0.0) {
+            const double det = m.cadence.observe(m.fields, double(kCpuHz) / double(kVIFieldCycles));
+            if (det != m.auto_target_fps) {
+                m.auto_target_fps = det;
+                m.eop.set_target_fps(det);
+            }
+        }
         if (m.frame_log) { // field, monotonic ns at the present, REL image, draws in the picture,
                            // movie (1: the game read a movie file in the last 120 fields, the same test as the clock setting)
             const auto now = std::chrono::steady_clock::now();
@@ -5220,6 +5235,7 @@ int main(int argc, char** argv) {
     m.ram = m.cpu.ram;
 
     if (opt.no_loading_screen) set_host_env("SAGAS_LOADING", "0");
+    m.explicit_target_fps = opt.target_fps;
     const bool early_eop = !opt.lan_host && !opt.lan_join;
     if (early_eop) {
         ensure_dir(opt.eop_dir);
@@ -5791,6 +5807,11 @@ int main(int argc, char** argv) {
             }
             if (g_pace_reset) { // a loaded state moved guest time and the counters
                 last_now = m.now; last_fields = m.fields; last_flips = m.xfb_flips; last_skip = m.idle_skipped;
+                m.cadence.reset();
+                if (m.explicit_target_fps <= 0.0 && m.auto_target_fps != 0.0) {
+                    m.auto_target_fps = 0.0;
+                    m.eop.set_target_fps(0.0);
+                }
                 g_pace_reset = false;
             }
             const double dt = std::chrono::duration<double>(t - last_t).count();
