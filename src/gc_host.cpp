@@ -72,6 +72,7 @@
 #include "gc_lan.h"
 #include "core_identity.h"
 #include "si_report.h"
+#include "session_rec.h"
 #ifdef _WIN32
 #include <cwchar>
 #endif
@@ -166,6 +167,9 @@ struct Options {
     int trace_exi = 0;
     std::string state_dir;  // save states (F5 / F7, the F1 menu); default <save-dir>/../states
     std::string load_state; // start from this state (after the renderer is up)
+    std::string record_session; // deterministic play-session output (.krec)
+    std::string replay_session; // deterministic play-session input (.krec)
+    bool replay_verify = true;  // verify 24 MiB guest-RAM checkpoints during replay
     // LAN play (gc_lan.h): host a game, or join one ("" with lan_join set: the first host of this game found)
     bool lan_host = false, lan_join = false;
     std::string lan_addr, lan_name;
@@ -212,6 +216,9 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--trace-exi") o.trace_exi = std::atoi(need("--trace-exi").c_str());
         else if (a == "--state-dir") o.state_dir = need("--state-dir");
         else if (a == "--load-state") o.load_state = need("--load-state");
+        else if (a == "--record-session") o.record_session = need("--record-session");
+        else if (a == "--replay-session") o.replay_session = need("--replay-session");
+        else if (a == "--no-replay-verify") o.replay_verify = false;
         else if (a == "--lan-host") o.lan_host = true;
         else if (a == "--lan-join") { o.lan_join = true; o.lan_addr = need("--lan-join"); if (o.lan_addr == "auto") o.lan_addr.clear(); }
         else if (a == "--lan-port") o.lan_port = std::atoi(need("--lan-port").c_str());
@@ -244,6 +251,9 @@ Options parse_options(int argc, char** argv) {
                 "  --trace-exi N     log the first N EXI transfers\n"
                 "  --state-dir DIR   save states (F5 saves, F7 loads the newest; default <save-dir>/../states)\n"
                 "  --load-state FILE start from a save state\n"
+                "  --record-session FILE  record deterministic play session (.krec) for PGO/BOLT training\n"
+                "  --replay-session FILE  replay deterministic play session (.krec) and verify RAM hashes\n"
+                "  --no-replay-verify     warn instead of stopping on RAM hash mismatch during replay\n"
                 "  --lan-host        host a LAN game: wait for a player on the local network (player 1)\n"
                 "  --lan-join ADDR   join a LAN game at ADDR[:PORT], or auto: the first host of this game found (player 2)\n"
                 "  --lan-port N      the host's UDP port (default 52370; announcements go to N + 1)\n"
@@ -254,6 +264,13 @@ Options parse_options(int argc, char** argv) {
             die(std::string("unknown argument: ") + a);
         }
     }
+    if (o.record_session.empty()) {
+        if (const char* r = std::getenv("KAMI_RECORD_SESSION"); r && *r) o.record_session = r;
+    }
+    if (o.replay_session.empty()) {
+        if (const char* r = std::getenv("KAMI_REPLAY_SESSION"); r && *r) o.replay_session = r;
+    }
+    if (const char* rv = std::getenv("KAMI_REPLAY_VERIFY"); rv && !std::strcmp(rv, "0")) o.replay_verify = false;
     if (o.core.empty()) die("--core is required (build it with scripts/make_core.sh)");
     if (o.disc.empty()) die("--disc is required (your own dump of the game disc)");
     if (o.eop.empty()) die("--eop is required: Eye of Providence is the only renderer in this port");
@@ -451,11 +468,8 @@ class EopSession {
                 }
             }
         }
-        if (!loading_wait_(gx_)) {
-            std::fprintf(stderr, "kami-gc: Eye of Providence session closed during initialisation\n");
-            return false;
-        }
-        // Direct GX: the renderer's typed GX stream (no FIFO bytes path).
+        // Direct GX: attach BEFORE loading_wait_ (matching Nimbus 2.4 nimbushost.c) so gx_attach() resolves
+        // configure_game_visuals() from the attached disc header in RAM before pre_gate() prewarms post-FX pipelines.
         {
             using GetGxApi = const tnrp::NimbusGxApi* (*)(uint32_t);
             GetGxApi get_api = reinterpret_cast<GetGxApi>(dlsym(lib_, "nimbus_gx_api"));
@@ -483,6 +497,10 @@ class EopSession {
                 return false;
             }
             set_sync(gx_, &EopSession::token_cb, &EopSession::finish_cb, this);
+        }
+        if (!loading_wait_(gx_)) {
+            std::fprintf(stderr, "kami-gc: Eye of Providence session closed during initialisation\n");
+            return false;
         }
         return true;
     }
@@ -984,6 +1002,12 @@ struct Machine {
     kami::Lan* lan = nullptr;
     bool lan_on = false;
     PadState lan_pads[2];
+    kami::SessionRecorder session_rec;
+    kami::SessionReplayer session_rep;
+    bool rec_on = false, rep_on = false, rep_verify = true;
+    PadState rec_pads[4];
+    uint8_t rec_pad_mask = 0x01;
+    bool rec_active() const { return rec_on || rep_on; }
     u32 si_comcsr = 0; // full 32-bit COMCSR
     u32 si_poll_reg = 0;
     u32 si_sr = 0;
@@ -2130,8 +2154,93 @@ void si_update_irq(Machine& m) {
     m.pi_set(Machine::PI_SI, tc || rd);
 }
 
+void flush_core_pgo_profiles(Machine& m, bool reset_after_write) {
+    for (Core& c : m.cores) {
+        if (!c.lib) continue;
+        auto write_fn = reinterpret_cast<int (*)(void)>(dlsym(c.lib, "__llvm_profile_write_file"));
+        if (!write_fn) continue;
+        (void)write_fn();
+        if (reset_after_write) {
+            if (auto reset_fn = reinterpret_cast<void (*)(void)>(dlsym(c.lib, "__llvm_profile_reset_counters")))
+                reset_fn();
+        }
+    }
+}
+
+void session_field(Machine& m) {
+    auto s8 = [](s32 v) { return int8_t(std::clamp<s32>(v, -128, 127)); };
+    if (m.rec_on) {
+        uint8_t mask = 0;
+        kami::RecPad rp[4]{};
+        for (int ch = 0; ch < 4; ++ch) {
+            const bool conn = (ch == 0) || m.live[ch].connected.load();
+            if (!conn) {
+                m.rec_pads[ch] = PadState{};
+                continue;
+            }
+            mask |= uint8_t(1u << ch);
+            rp[ch].buttons = uint16_t(m.live[ch].buttons.load());
+            rp[ch].x = s8(m.live[ch].x.load());
+            rp[ch].y = s8(m.live[ch].y.load());
+            rp[ch].cx = s8(m.live[ch].cx.load());
+            rp[ch].cy = s8(m.live[ch].cy.load());
+            rp[ch].l = uint8_t(std::min<u32>(m.live[ch].l.load(), 255));
+            rp[ch].r = uint8_t(std::min<u32>(m.live[ch].r.load(), 255));
+            PadState& p = m.rec_pads[ch];
+            p.buttons = rp[ch].buttons;
+            p.x = rp[ch].x; p.y = rp[ch].y;
+            p.cx = rp[ch].cx; p.cy = rp[ch].cy;
+            p.l = rp[ch].l; p.r = rp[ch].r;
+        }
+        m.rec_pad_mask = mask;
+        std::string err;
+        if (!m.session_rec.record_field(m.fields, m.ram, kRamSize, mask, rp, err)) {
+            std::fprintf(stderr, "kami-gc: %s\n", err.c_str());
+            m.rec_on = false;
+        }
+    } else if (m.rep_on) {
+        uint8_t mask = 0;
+        kami::RecPad rp[4]{};
+        std::string err;
+        const auto st = m.session_rep.next_field(m.fields, m.ram, kRamSize, m.rep_verify, mask, rp, err);
+        if (st == kami::SessionReplayer::StepResult::kEof) {
+            std::fprintf(stderr, "kami-gc: session replay complete (%llu fields, %llu/%llu RAM checkpoints matched)\n",
+                         (unsigned long long)m.session_rep.fields(),
+                         (unsigned long long)m.session_rep.checkpoints_ok(),
+                         (unsigned long long)(m.session_rep.checkpoints_ok() + m.session_rep.checkpoints_bad()));
+            m.rep_on = false;
+            m.quit = true;
+            m.stop_reason = "session replay complete";
+            return;
+        }
+        if (st != kami::SessionReplayer::StepResult::kOk) {
+            std::fprintf(stderr, "kami-gc: %s\n", err.c_str());
+            m.rep_on = false;
+            m.quit = true;
+            m.stop_reason = err;
+            if (st == kami::SessionReplayer::StepResult::kMismatch && m.rep_verify) die(err);
+            return;
+        }
+        if (!err.empty()) std::fprintf(stderr, "kami-gc: warning: %s\n", err.c_str());
+        m.rec_pad_mask = mask;
+        for (int ch = 0; ch < 4; ++ch) {
+            if (!(mask & (1u << ch))) {
+                m.rec_pads[ch] = PadState{};
+                continue;
+            }
+            PadState& p = m.rec_pads[ch];
+            p.buttons = rp[ch].buttons;
+            p.x = rp[ch].x; p.y = rp[ch].y;
+            p.cx = rp[ch].cx; p.cy = rp[ch].cy;
+            p.l = rp[ch].l; p.r = rp[ch].r;
+        }
+    }
+    if ((m.fields % 3600u) == 0) flush_core_pgo_profiles(m, true);
+}
+
 PadState current_pad(const Machine& m, int ch) {
     if (m.lan_on) return ch < 2 ? m.lan_pads[ch] : PadState{};
+    if (m.rec_active()) return (ch < 4 && (m.rec_pad_mask & (1u << ch))) ? m.rec_pads[ch] : PadState{};
     PadState pad = m.pads[ch];
     pad.buttons = m.live[ch].buttons.load();
     pad.x = m.live[ch].x.load(); pad.y = m.live[ch].y.load();
@@ -2150,6 +2259,7 @@ bool si_pad_present(const Machine& m, int ch) {
     // controller). Channels 1-3 answer while the renderer reports a
     // controller on that port, so a second controller is player 2.
     if (m.lan_on) return ch < 2; // LAN play: the host's pad and the joiner's
+    if (m.rec_active()) return ch < 4 && (m.rec_pad_mask & (1u << ch)) != 0;
     return ch == 0 || (ch < 4 && m.live[ch].connected.load());
 }
 
@@ -2930,7 +3040,7 @@ u64 ext_read(NimbusCPU* cpu, u32 addr, u8 size) {
         // does (exact replays). Colour (GXPeekARGB) and no snapshot yet: 0.
         static const bool peek_on = !(KENV("KAMI_EFB_PEEK") && !std::strcmp(KENV("KAMI_EFB_PEEK"), "0"));
         unsigned z = 0;
-        if (peek_on && !m.lan_on && (addr & 0x400000u) && m.eop.efb_peek_z((addr >> 2) & 0x3FFu, (addr >> 12) & 0x3FFu, z)) {
+        if (peek_on && !m.lan_on && !m.rec_active() && (addr & 0x400000u) && m.eop.efb_peek_z((addr >> 2) & 0x3FFu, (addr >> 12) & 0x3FFu, z)) {
             ++m.efb_peeks_served;
             return z & 0xFFFFFFu;
         }
@@ -3485,6 +3595,7 @@ void fire_events(Machine& m) {
             if (m.vi_half_line == 0 || m.vi_half_line == kViHalfLinesPerFrame / 2) {
                 ++m.fields;
                 if (m.lan_on) lan_field(m);
+                else if (m.rec_active()) session_field(m);
                 if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
                     const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
                     if (KENV("KAMI_TRACE_FONT")) {
@@ -4955,7 +5066,7 @@ int host_service(NimbusCPU* c) {
     publish_irq(m);
     if (m.quit || g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed))
         return 0;
-    if (!m.lan_on) {
+    if (!m.lan_on && !m.rec_active()) {
         if (const SagasControlsHead* ctl = m.eop.controls(); ctl && ctl->paused) return 0;
     }
     const u64 nxt = m.next_event_at();
@@ -5211,10 +5322,36 @@ int main(int argc, char** argv) {
         m.lan = &lan;
         m.lan_on = true;
     }
+    if (!opt.record_session.empty() || !opt.replay_session.empty()) {
+        if (!opt.record_session.empty() && !opt.replay_session.empty())
+            die("--record-session and --replay-session: choose one");
+        if (opt.lan_host || opt.lan_join)
+            die("session recording/replay cannot be combined with LAN play");
+        if (!opt.load_state.empty())
+            die("session recording/replay starts from power-on; --load-state cannot be used with it");
+        m.det_sync = true;
+        m.rep_verify = opt.replay_verify;
+    }
     if (early_eop) m.eop.loading_progress("Loading memory card...", 0.88);
-    m.card_path = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
-    card_load(m, m.card_path);
-    std::fprintf(stderr, "kami-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
+    if (!opt.replay_session.empty()) {
+        std::string rep_err;
+        if (!m.session_rep.open(opt.replay_session, m.disc.game_id(), m.card, rep_err)) die(rep_err);
+        m.card_path.clear(); // replay uses an isolated in-memory copy of the recorded card
+        m.card_dirty = false;
+        m.rep_on = true;
+        std::fprintf(stderr, "kami-gc: replaying session %s (%zu KiB recorded memory card)\n",
+                     opt.replay_session.c_str(), m.card.size() / 1024);
+    } else {
+        m.card_path = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
+        card_load(m, m.card_path);
+        std::fprintf(stderr, "kami-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
+        if (!opt.record_session.empty()) {
+            std::string rec_err;
+            if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err)) die(rec_err);
+            m.rec_on = true;
+            std::fprintf(stderr, "kami-gc: recording deterministic session -> %s\n", opt.record_session.c_str());
+        }
+    }
 
     // CPU hooks.
     m.cpu.external_read = ext_read;
@@ -5248,7 +5385,7 @@ int main(int argc, char** argv) {
         if (!m.eop.begin_loading(opt.eop, opt.eop_dir, m.disc.game_id(), opt.texture_pack, opt.target_fps, opt.shader_seed))
             die("Eye of Providence session failed to open (this port has no other renderer)");
     }
-    const bool interactive_loading = early_eop && !opt.uncapped && opt.frames == 0 && opt.max_seconds == 0 && !opt.no_loading_screen;
+    const bool interactive_loading = early_eop && !opt.uncapped && !m.rep_on && opt.frames == 0 && opt.max_seconds == 0 && !opt.no_loading_screen;
     if (!m.eop.finish_loading(m.ram, kRamSize, interactive_loading))
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_game_id(m.disc.game_id());
@@ -5344,7 +5481,7 @@ int main(int argc, char** argv) {
                 }
                 const bool movie_now = m.movie_read_seen && m.fields <= m.movie_read_field + 120u;
                 m.cycle_mul = m.eop.has_extended_controls()
-                                  ? kami::cpu_clock_cycle_mul(m.lan_on, ctl->frame_rate, ctl->cpu_clock, movie_now)
+                                  ? kami::cpu_clock_cycle_mul(m.lan_on || m.rec_active(), ctl->frame_rate, ctl->cpu_clock, movie_now)
                                   : 256u;
             } else {
                 m.cycle_mul = 256u;
@@ -5355,6 +5492,11 @@ int main(int argc, char** argv) {
                 g_state_load_path.clear();
                 std::fprintf(stderr, "kami-gc: LAN: save states are off while playing on the LAN\n");
             }
+            if (m.rec_active() && g_state_load.load(std::memory_order_relaxed)) {
+                g_state_load.store(false, std::memory_order_relaxed);
+                g_state_load_path.clear();
+                std::fprintf(stderr, "kami-gc: state load is off during deterministic session recording/replay\n");
+            }
             if (g_state_save.load(std::memory_order_relaxed) && g_state_save.exchange(false)) save_state(m);
             if (g_state_load.load(std::memory_order_relaxed) && g_state_load.exchange(false)) {
                 load_state(m, g_state_load_path);
@@ -5363,7 +5505,10 @@ int main(int argc, char** argv) {
                 same_pc_slices = 0;
                 idle_latched = false;
             }
-            if (!m.lan_on && ctl && ctl->paused) {
+            if (!m.lan_on && !m.rep_on && ctl && ctl->paused) {
+                if (!paused_hold) {
+                    flush_core_pgo_profiles(m, true);
+                }
                 paused_hold = true;
                 gx_flush(m);
                 m.eop.publish();
@@ -5678,6 +5823,13 @@ int main(int argc, char** argv) {
                  (unsigned long long)m.eop.tap_fifo_bytes, (unsigned long long)m.lift_draws,
                  (unsigned long long)m.lift_spills);
     m.eop.close();
+    if (m.session_rec.is_open()) {
+        std::fprintf(stderr, "kami-gc: saved session recording (%llu fields, %llu RAM checkpoints)\n",
+                     (unsigned long long)m.session_rec.fields(), (unsigned long long)m.session_rec.checkpoints());
+        m.session_rec.close();
+    }
+    m.session_rep.close();
+    flush_core_pgo_profiles(m, true);
     if (m.efb_peeks || m.efb_pokes || m.efb_peeks_served)
         std::fprintf(stderr, "kami-gc: EFB peeks %llu from the renderer's depth, %llu answered 0; pokes %llu (ignored)\n",
                      (unsigned long long)m.efb_peeks_served, (unsigned long long)m.efb_peeks, (unsigned long long)m.efb_pokes);
