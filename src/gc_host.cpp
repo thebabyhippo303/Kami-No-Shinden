@@ -53,6 +53,7 @@
 #include <sched.h>
 #include <sys/file.h>
 #endif
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
@@ -63,6 +64,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #include "cpu_abi.h"
@@ -189,6 +191,18 @@ Options parse_options(int argc, char** argv) {
         if (a == "--core") o.core = need("--core");
         else if (a == "--rel-core") o.rel_cores.push_back(need("--rel-core"));
         else if (a == "--rel-image") o.rel_images.push_back(need("--rel-image"));
+        else if (a == "--rel-images-file") {
+            const std::string path = need("--rel-images-file");
+            std::ifstream f(path);
+            if (!f) die("cannot open --rel-images-file: " + path);
+            std::string line;
+            while (std::getline(f, line)) {
+                const size_t a0 = line.find_first_not_of(" \t\r\n");
+                if (a0 == std::string::npos || line[a0] == '#') continue;
+                const size_t a1 = line.find_last_not_of(" \t\r\n");
+                o.rel_images.push_back(line.substr(a0, a1 - a0 + 1));
+            }
+        }
         else if (a == "--idle") o.idle = need("--idle");
         else if (a == "--retrace-wait") o.retrace_wait = need("--retrace-wait");
         else if (a == "--disc") o.disc = need("--disc");
@@ -233,7 +247,8 @@ Options parse_options(int argc, char** argv) {
                 "  --no-loading-screen skip Eye of Providence pre-boot loading screen wait (SAGAS_LOADING=0)\n"
                 "  --target-fps FPS  game's native frame rate for HUD/renderer telemetry (e.g. 30 or 60)\n"
                 "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
-                "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (Kit 07 images, e.g. rel5_)\n"
+                "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (BASE=any:CANON_BASE for relocatable)\n"
+                "  --rel-images-file PATH         file of --rel-image specs (one per line, # comments allowed)\n"
                 "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
                 "                    guest time moves to the next event while it would spin on an empty run queue\n"
                 "  --retrace-wait PC  verify a retrace counter poll and wait one guest event at a time\n"
@@ -866,7 +881,9 @@ struct Core {
     const NimbusModule* module = nullptr;
     std::string prefix; // symbol prefix of an image inside a shared module ("rel5_"), "" for the main image
     bool is_rel = false;
+    bool rel_relocatable = false;
     u32 rel_id = 0, rel_base = 0, rel_bss = 0;
+    u32* rel_delta = nullptr;        // relocatable REL: linked_base - canonical rel_base
     bool has_gx = false; // false: the module never writes the gather pipe (no Direct GX sites, no state)
     u8* gp_buf = nullptr;
     u32* gp_n = nullptr;
@@ -887,6 +904,7 @@ struct Machine {
     void* core_lib = nullptr;
     const NimbusModule* module = nullptr;
     std::vector<Core> cores;      // [0] = main executable
+    std::unordered_map<u32, size_t> reloc_by_id; // relocatable REL module id -> index in cores[]
     size_t active_core = 0;       // the core whose gather state is current
     int (*execute)(NimbusCPU*, u32) = nullptr;
     void (*take_exception)(NimbusCPU*, u32, u32, u32, u32) = nullptr;
@@ -4323,37 +4341,41 @@ void* android_load_core(const std::string& path) {
 }
 #endif
 
-Core load_core(const std::string& path, const std::string& prefix = "") {
+Core load_core(const std::string& path, const std::string& prefix = "", void* existing_lib = nullptr) {
     Core c;
     c.path = path;
     c.prefix = prefix;
+    if (existing_lib) {
+        c.lib = existing_lib;
+    } else {
 #if defined(__ANDROID__)
-    c.lib = android_load_core(path);
+        c.lib = android_load_core(path);
 #else
-    c.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        c.lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (!c.lib) die(std::string("cannot load lifted core: ") + dlerror());
+        if (!c.lib) die(std::string("cannot load lifted core: ") + dlerror());
 #ifdef _WIN32
-    // Some Windows core builds export an absent optional function at an address outside their own image (the PE
-    // form of an unresolved weak symbol); a call to it jumps into nothing. Refuse such a DLL by name.
-    {
-        const auto* b = static_cast<const unsigned char*>(c.lib);
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(b + reinterpret_cast<const IMAGE_DOS_HEADER*>(b)->e_lfanew);
-        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        const DWORD image = nt->OptionalHeader.SizeOfImage;
-        if (dir.VirtualAddress && dir.Size) {
-            const auto* ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(b + dir.VirtualAddress);
-            const auto* fn = reinterpret_cast<const DWORD*>(b + ex->AddressOfFunctions);
-            const auto* names = reinterpret_cast<const DWORD*>(b + ex->AddressOfNames);
-            const auto* ords = reinterpret_cast<const WORD*>(b + ex->AddressOfNameOrdinals);
-            for (DWORD i = 0; i < ex->NumberOfNames; ++i)
-                if (fn[ords[i]] >= image)
-                    die(std::string("this core DLL exports ") + reinterpret_cast<const char*>(b + names[i]) +
-                        " outside its own image, so the game would crash when it calls it; use a core built with that "
-                        "function present (for the Nimbus 2.4 Windows cores: the released relinks): " + path);
+        // Some Windows core builds export an absent optional function at an address outside their own image (the PE
+        // form of an unresolved weak symbol); a call to it jumps into nothing. Refuse such a DLL by name.
+        {
+            const auto* b = static_cast<const unsigned char*>(c.lib);
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(b + reinterpret_cast<const IMAGE_DOS_HEADER*>(b)->e_lfanew);
+            const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            const DWORD image = nt->OptionalHeader.SizeOfImage;
+            if (dir.VirtualAddress && dir.Size) {
+                const auto* ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(b + dir.VirtualAddress);
+                const auto* fn = reinterpret_cast<const DWORD*>(b + ex->AddressOfFunctions);
+                const auto* names = reinterpret_cast<const DWORD*>(b + ex->AddressOfNames);
+                const auto* ords = reinterpret_cast<const WORD*>(b + ex->AddressOfNameOrdinals);
+                for (DWORD i = 0; i < ex->NumberOfNames; ++i)
+                    if (fn[ords[i]] >= image)
+                        die(std::string("this core DLL exports ") + reinterpret_cast<const char*>(b + names[i]) +
+                            " outside its own image, so the game would crash when it calls it; use a core built with that "
+                            "function present (for the Nimbus 2.4 Windows cores: the released relinks): " + path);
+            }
         }
-    }
 #endif
+    }
     // Kit 07 cores export nimbus_get_module; the Nimbus 2.4 GameCube cores export the same descriptor
     // (layout 3) as staticrecomp_get_module.
     using GetModule = const NimbusModule* (*)();
@@ -4986,7 +5008,7 @@ void use_core_gx(Machine& m, size_t next) {
 // Which core runs guest code at pc: the main executable's text, or a REL
 // module the SDK has linked (OS module list at 0x800030C8) whose id, base
 // and BSS match a lifted REL core. Anything else is a loud stop.
-size_t core_for_pc(Machine& m, u32 pc) {
+size_t core_for_pc(Machine& m, u32 pc, u32* out_linked_base = nullptr) {
     if (pc < 0x80000000u || (pc & 0x3FFFFFFFu) < 0x3000u) return 0; // vectors, real-mode aliases: main core
     for (const auto& r : m.disc.text_ranges())
         if (pc >= r.first && pc < r.second) return 0;
@@ -5008,14 +5030,20 @@ size_t core_for_pc(Machine& m, u32 pc) {
                 return false;
             };
             if (here) {
-                // A module the game links at more than one address (Harvest Moon's wlp1 moves with the heap) has one
-                // lifted core per address: the one lifted for where it is linked now runs.
+                // Prefer an exact fixed-address match; otherwise match a relocatable core for this module ID.
                 const Core* other = nullptr;
                 for (size_t k = 1; k < m.cores.size(); ++k) {
                     const Core& c = m.cores[k];
-                    if (c.rel_id != id) continue;
-                    if (c.rel_base == mod && (!c.rel_bss || has_section_at(c.rel_bss))) return k;
+                    if (c.rel_id != id || c.rel_relocatable) continue;
+                    if (c.rel_base == mod && (!c.rel_bss || has_section_at(c.rel_bss))) {
+                        if (out_linked_base) *out_linked_base = mod;
+                        return k;
+                    }
                     other = &c;
+                }
+                if (auto it = m.reloc_by_id.find(id); it != m.reloc_by_id.end()) {
+                    if (out_linked_base) *out_linked_base = mod;
+                    return it->second;
                 }
                 if (other) {
                     char buf[200];
@@ -5114,18 +5142,41 @@ int main(int argc, char** argv) {
                      c.module->game, c.rel_id, c.rel_base, c.rel_bss, c.module->function_count);
         m.cores.push_back(c);
     }
-    for (const std::string& spec : opt.rel_images) { // ID:BASE:BSS:PREFIX, inside the main core's file
+    size_t reloc_count = 0;
+    u32 total_rel_funcs = 0;
+    for (const std::string& spec : opt.rel_images) { // ID:BASE:BSS:PREFIX (or ID:any:CANON_BASE:PREFIX), inside the main core's file
         size_t p1 = spec.find(':'), p2 = spec.find(':', p1 + 1), p3 = spec.find(':', p2 + 1);
         if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos || p3 + 1 >= spec.size())
             die("--rel-image expects ID:BASE:BSS:PREFIX, got " + spec);
-        Core c = load_core(opt.core, spec.substr(p3 + 1));
+        Core c = load_core(opt.core, spec.substr(p3 + 1), m.core_lib);
         c.is_rel = true;
         c.rel_id = u32(std::strtoul(spec.substr(0, p1).c_str(), nullptr, 0));
-        c.rel_base = u32(std::strtoul(spec.substr(p1 + 1, p2 - p1 - 1).c_str(), nullptr, 0));
-        c.rel_bss = u32(std::strtoul(spec.substr(p2 + 1, p3 - p2 - 1).c_str(), nullptr, 0));
-        std::fprintf(stderr, "kami-gc: REL image %s (%s*): module %u at %08x (bss %08x), %u guest functions\n",
-                     c.module->game, c.prefix.c_str(), c.rel_id, c.rel_base, c.rel_bss, c.module->function_count);
+        const std::string base_s = spec.substr(p1 + 1, p2 - p1 - 1);
+        const std::string bss_s = spec.substr(p2 + 1, p3 - p2 - 1);
+        if (base_s == "any" || base_s == "reloc") {
+            c.rel_relocatable = true;
+            c.rel_base = u32(std::strtoul(bss_s.c_str(), nullptr, 0));
+            c.rel_bss = 0;
+            c.rel_delta = reinterpret_cast<u32*>(csym(c, "nimbus_rel_delta"));
+            if (!c.rel_delta)
+                die("--rel-image relocatable module missing nimbus_rel_delta: " + c.prefix);
+            ++reloc_count;
+            m.reloc_by_id[c.rel_id] = m.cores.size();
+        } else {
+            c.rel_base = u32(std::strtoul(base_s.c_str(), nullptr, 0));
+            c.rel_bss = u32(std::strtoul(bss_s.c_str(), nullptr, 0));
+        }
+        total_rel_funcs += c.module->function_count;
+        if (opt.rel_images.size() <= 12) {
+            std::fprintf(stderr, "kami-gc: REL image %s (%s*): module %u at %s%08x (bss %08x), %u guest functions\n",
+                         c.module->game, c.prefix.c_str(), c.rel_id, c.rel_relocatable ? "any@" : "",
+                         c.rel_base, c.rel_bss, c.module->function_count);
+        }
         m.cores.push_back(c);
+    }
+    if (opt.rel_images.size() > 12) {
+        std::fprintf(stderr, "kami-gc: loaded %zu REL images (%zu relocatable, %u total guest functions)\n",
+                     opt.rel_images.size(), reloc_count, total_rel_funcs);
     }
     std::fprintf(stderr, "kami-gc: core %s entry %08x (%u guest functions)\n", m.module->game, m.module->entry,
                  m.module->function_count);
@@ -5612,10 +5663,18 @@ int main(int argc, char** argv) {
             if (before_pc == wp && last_pc != wp)
                 std::fprintf(stderr, "[watchpc] pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x t=%.3f\n", u32(before_pc),
                              m.cpu.lr, m.cpu.gpr[3], m.cpu.gpr[4], m.cpu.gpr[5], double(m.now) / double(kCpuHz));
-        const size_t ci = core_for_pc(m, m.cpu.pc);
+        u32 linked_base = 0;
+        const size_t ci = core_for_pc(m, m.cpu.pc, &linked_base);
         if (ci) m.scene_rel = m.cores[ci].rel_id;
         use_core_gx(m, ci);
-        if (!m.cores[ci].module->execute(&m.cpu, m.cpu.pc)) {
+        u32 exec_pc = m.cpu.pc;
+        u32 rel_delta = 0;
+        if (ci && m.cores[ci].rel_relocatable) {
+            rel_delta = linked_base - m.cores[ci].rel_base;
+            *m.cores[ci].rel_delta = rel_delta;
+            exec_pc = m.cpu.pc - rel_delta;
+        }
+        if (!m.cores[ci].module->execute(&m.cpu, exec_pc)) {
             auto word_at = [&](u32 guest) -> u32 {
                 const uint8_t* q = m.ram_ptr(guest, 4);
                 return q ? rd32be(q) : 0xDEADBEEFu;
@@ -5634,6 +5693,10 @@ int main(int argc, char** argv) {
                 }
             }
             die(buf);
+        }
+        if (ci && m.cores[ci].rel_relocatable &&
+            m.cpu.pc >= m.cores[ci].rel_base && m.cpu.pc < m.cores[ci].rel_base + 0x8000u) {
+            m.cpu.pc += rel_delta;
         }
         s64 consumed = g_slice_budget - m.cpu.downcount;
         if (consumed < 1) consumed = 1;
