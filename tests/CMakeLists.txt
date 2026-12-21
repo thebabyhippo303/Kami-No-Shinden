@@ -35,3 +35,7 @@ add_test(NAME si_report COMMAND test_si_report)
 add_executable(test_session_rec session_rec.cpp)
 target_include_directories(test_session_rec PRIVATE ../src)
 add_test(NAME session_rec COMMAND test_session_rec)
+
+add_executable(test_profile_flush profile_flush.cpp)
+target_include_directories(test_profile_flush PRIVATE ../src)
+add_test(NAME profile_flush COMMAND test_profile_flush)

@@ -75,6 +75,7 @@
 #include "core_identity.h"
 #include "si_report.h"
 #include "session_rec.h"
+#include "profile_flush.h"
 #ifdef _WIN32
 #include <cwchar>
 #endif
@@ -2173,16 +2174,9 @@ void si_update_irq(Machine& m) {
 }
 
 void flush_core_pgo_profiles(Machine& m, bool reset_after_write) {
-    for (Core& c : m.cores) {
-        if (!c.lib) continue;
-        auto write_fn = reinterpret_cast<int (*)(void)>(dlsym(c.lib, "__llvm_profile_write_file"));
-        if (!write_fn) continue;
-        (void)write_fn();
-        if (reset_after_write) {
-            if (auto reset_fn = reinterpret_cast<void (*)(void)>(dlsym(c.lib, "__llvm_profile_reset_counters")))
-                reset_fn();
-        }
-    }
+    auto lookup = [](void* lib, const char* symbol) { return dlsym(lib, symbol); };
+    if (const auto failed = kami::flush_profiles(m.cores, reset_after_write, lookup))
+        std::fprintf(stderr, "kami-gc: profile write failed for %u libraries, counters retained\n", failed);
 }
 
 void session_field(Machine& m) {
