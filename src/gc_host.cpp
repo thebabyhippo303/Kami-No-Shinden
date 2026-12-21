@@ -927,6 +927,7 @@ struct Machine {
     s32 idle_sda = 0;            // its run-queue word, relative to r13
     u32 scene_rel = 0;           // the REL image last run (5 menus/hall, 4 battle; 0 none yet)
     FILE* frame_log = nullptr;   // KAMI_FRAME_LOG: one line per game picture (DEV timing)
+    std::chrono::steady_clock::time_point frame_log_flushed{}; // last flush of frame_log (once a second)
     u32 cycle_mul = 256;         // EoP CPU clock scale (256 = stock 100%; locked to 256 on LAN)
     u64 movie_read_field = 0;    // most recent video field that read a movie file (.bik/.thp/.m2v/.sfd)
     bool movie_read_seen = false;
@@ -2103,11 +2104,17 @@ void vi_present(Machine& m) {
     if (m.eop.display_copies != m.copies_at_present) {
         m.copies_at_present = m.eop.display_copies;
         ++m.xfb_flips;
-        if (m.frame_log) // field, monotonic ns at the present, REL image, draws in the picture
+        if (m.frame_log) { // field, monotonic ns at the present, REL image, draws in the picture
+            const auto now = std::chrono::steady_clock::now();
             std::fprintf(m.frame_log, "%llu %lld %u %llu\n", (unsigned long long)m.fields,
                          (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch()).count(),
+                             now.time_since_epoch()).count(),
                          m.scene_rel, (unsigned long long)(m.lift_draws - m.draws_at_present));
+            if (now - m.frame_log_flushed >= std::chrono::seconds(1)) { // a reader of a live run sees lines within a second
+                std::fflush(m.frame_log);
+                m.frame_log_flushed = now;
+            }
+        }
     }
     if (const char* r = KENV("KAMI_TRACE_FIN")) { // diagnostics: "LO:HI" fields, GPU sync state per field
         static unsigned long long lo = std::strtoull(r, nullptr, 10), hi = std::strchr(r, ':') ? std::strtoull(std::strchr(r, ':') + 1, nullptr, 10) : ~0ull;
