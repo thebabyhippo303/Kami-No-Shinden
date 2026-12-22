@@ -80,6 +80,7 @@
 #include "cadence.h"
 #include "core_identity.h"
 #include "si_report.h"
+#include "replay_proof.h"
 #include "session_rec.h"
 #include "card_flush.h"
 #include "profile_flush.h"
@@ -184,6 +185,7 @@ struct Options {
     std::string load_state; // start from this state (after the renderer is up)
     std::string record_session; // deterministic play-session output (.krec)
     std::string replay_session; // deterministic play-session input (.krec)
+    std::string proof;          // with a replay: write down what the core did (replay_proof.h)
     // LAN play (gc_lan.h): host a game, or join one ("" with lan_join set: the first host of this game found)
     bool lan_host = false, lan_join = false;
     std::string lan_addr, lan_name;
@@ -245,6 +247,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--load-state") o.load_state = need("--load-state");
         else if (a == "--record-session") o.record_session = need("--record-session");
         else if (a == "--replay-session") o.replay_session = need("--replay-session");
+        else if (a == "--proof") o.proof = need("--proof");
         else if (a == "--no-replay-verify") {} // accepted for older front ends: replays check nothing
         else if (a == "--lan-host") o.lan_host = true;
         else if (a == "--lan-join") { o.lan_join = true; o.lan_addr = need("--lan-join"); if (o.lan_addr == "auto") o.lan_addr.clear(); }
@@ -283,6 +286,8 @@ Options parse_options(int argc, char** argv) {
                 "  --load-state FILE start from a save state\n"
                 "  --record-session FILE  record deterministic play session (.krec) for PGO/BOLT training\n"
                 "  --replay-session FILE  replay the inputs of a recorded play session (.krec)\n"
+                "  --proof FILE      with --replay-session: write down what the core did (memory, registers, drawing, devices),\n"
+                "                    one line a second; two cores built from the same lift must write the same file\n"
                 "  --lan-host        host a LAN game: wait for a player on the local network (player 1)\n"
                 "  --lan-join ADDR   join a LAN game at ADDR[:PORT], or auto: the first host of this game found (player 2)\n"
                 "  --lan-port N      the host's UDP port (default 52370; announcements go to N + 1)\n"
@@ -549,6 +554,7 @@ class EopSession {
         // Only when records were added since the last batch.
         if (gxapi_ && stream_ && stream_->cmd != stream_->cmd_begin) gxapi_->publish(stream_);
     }
+    kami::ReplayProof* proof = nullptr;   // set while a replay is written down
     u64 tap_fifo_records = 0, tap_draw_records = 0, tap_xf_records = 0, tap_bp_records = 0, tap_cp_records = 0,
         tap_other_records = 0, tap_fifo_bytes = 0;
     void set_input(SagasLiveInput cb) { set_input_(gx_, cb); }
@@ -831,6 +837,7 @@ class EopSession {
         EopSession* e = static_cast<EopSession*>(user);
         for (uint32_t i = 0; i < ncmds; ++i) {
             e->shadow_record(cmds[i], words);
+            if (e->proof) e->proof->gx(cmds[i], words, e->shadow.xf, e->ram_, e->ram_bytes_);
             switch (cmds[i].type) {
             case tnrp::kGxFifoBytes: ++e->tap_fifo_records; e->tap_fifo_bytes += cmds[i].a; break;
             case tnrp::kGxDraw: ++e->tap_draw_records; break;
@@ -1070,6 +1077,7 @@ struct Machine {
     PadState lan_pads[2];
     kami::SessionRecorder session_rec;
     kami::SessionReplayer session_rep;
+    kami::ReplayProof proof;
     bool rec_on = false, rep_on = false;
     PadState rec_pads[4];
     uint8_t rec_pad_mask = 0x01;
@@ -3105,7 +3113,9 @@ u64 ext_read(NimbusCPU* cpu, u32 addr, u8 size) {
         // The access stalls the CPU; polling loops see time pass at this grain.
         m.slice_extra += kMmioAccessCycles;
         m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
-        return mmio_read(m, addr & 0xFFFFFFu, size);
+        const u64 value = mmio_read(m, addr & 0xFFFFFFu, size);
+        if (m.proof.on()) m.proof.io(false, addr, size, value, m.now + m.slice_extra);
+        return value;
     }
     if (m.vmem && addr >= kVmemBase && u64(addr) + size <= u64(kVmemBase) + kVmemSize) {
         const u8* p = m.vmem + (addr - kVmemBase);
@@ -3155,6 +3165,7 @@ void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
     if ((addr & 0xFF000000u) == 0xCC000000u) {
         m.slice_extra += kMmioAccessCycles;
         m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
+        if (m.proof.on()) m.proof.io(true, addr, size, value, m.now + m.slice_extra);
         // 32-bit stores go through the device-aware path (DI/EXI/SI/GP);
         // everything else falls back to composed 16-bit halves there.
         if (size == 4) {
@@ -3772,6 +3783,7 @@ void fire_events(Machine& m) {
                 // fresh report (the SDK reads the latest one each frame).
                 if (m.si_poll_reg && ((m.si_poll_reg >> 8) & 0xFFu)) si_poll(m);
                 vi_present(m);
+                if (m.proof.on()) m.proof.field(m.fields, m.now, m.cpu, m.ram, kRamSize);
                 if (m.opt.frames && m.fields >= m.opt.frames) {
                     m.quit = true;
                     m.stop_reason = "frame limit reached";
@@ -5511,6 +5523,7 @@ int main(int argc, char** argv) {
             die("session recording/replay starts from power-on; --load-state cannot be used with it");
         m.det_sync = true;
     }
+    if (!opt.proof.empty() && opt.replay_session.empty()) die("--proof needs --replay-session: only a replay can be repeated exactly");
     if (early_eop) m.eop.loading_progress("Loading memory card...", 0.88);
     if (!opt.replay_session.empty()) {
         std::string rep_err;
@@ -5518,6 +5531,10 @@ int main(int argc, char** argv) {
         m.card_path.clear(); // replay uses an isolated in-memory copy of the recorded card
         m.card_flush_state.reset();
         m.rep_on = true;
+        if (!opt.proof.empty()) {
+            if (!m.proof.open(opt.proof, m.disc.game_id(), rep_err)) die(rep_err);
+            m.eop.proof = &m.proof;
+        }
         if (idle_auto && idle && !(m.session_rep.flags() & kami::kRecIdleSkip)) {
             m.idle_pc = 0; // recorded without the skip: its timing is part of the recording
             std::fprintf(stderr, "kami-gc: this session was recorded without idle skipping, so it replays without it\n");
@@ -6073,6 +6090,11 @@ int main(int argc, char** argv) {
         m.session_rec.close();
     }
     m.session_rep.close();
+    if (m.proof.on()) {
+        m.eop.proof = nullptr;
+        if (!m.proof.close(m.stop_reason == "session replay complete", m.fields, m.now)) die("the proof file could not be written completely: " + opt.proof);
+        std::fprintf(stderr, "kami-gc: proof written to %s\n", opt.proof.c_str());
+    }
     flush_core_pgo_profiles(m, true);
     if (m.efb_peeks || m.efb_pokes || m.efb_peeks_served)
         std::fprintf(stderr, "kami-gc: EFB peeks %llu from the renderer's depth, %llu answered 0; pokes %llu (ignored)\n",
