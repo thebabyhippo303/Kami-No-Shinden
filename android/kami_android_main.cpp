@@ -6,8 +6,10 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -52,8 +54,12 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** 
         std::freopen(args[2], "a", stdout);
         args.erase(args.begin() + 1, args.begin() + 3);
     }
-    for (size_t i = 1; i + 1 < args.size(); ++i)
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
         if (!std::strcmp(args[i], "--eop")) g_renderer = args[i + 1];
+        // An app starts in "/", where nothing can be written. The renderer's menu and the host keep the cheats in user/cheats.
+        if (!std::strcmp(args[i], "--eop-dir") && chdir(args[i + 1]))
+            __android_log_print(ANDROID_LOG_WARN, KAMI_LOG_TAG, "%s: %s", args[i + 1], std::strerror(errno));
+    }
     __android_log_print(ANDROID_LOG_INFO, KAMI_LOG_TAG, "kami-gc starting (%zu arguments)", args.size());
     args.push_back(nullptr);
     const int rc = kami_host_main(int(args.size() - 1), args.data());
