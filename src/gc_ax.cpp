@@ -37,10 +37,8 @@ enum : u32 {
     PB_RATIO_HI = 0xA6, PB_RATIO_LO = 0xA8, PB_FRAC = 0xAA,
     PB_LAST = 0xAC,         // last_samples[4]
     PB_LOOP_PS = 0xB4, PB_LOOP_YN1 = 0xB6, PB_LOOP_YN2 = 0xB8,
-    // Later SDKs (Power Rangers: Dino Thunder's AX, Dec 2003) add a low-pass block here: on, yn1, a0, b0. Older
-    // layouts have padding (zero) in its place. This frame does not apply the filter, so a voice that turns it on
-    // is a loud stop, never a silent difference.
-    PB_LPF_ON = 0xBA,
+    // Later SDKs (Power Rangers: Dino Thunder's AX, Dec 2003) add a low-pass block here. Older layouts have padding (zero) in its place.
+    PB_LPF_ON = 0xBA, PB_LPF_YN1 = 0xBC, PB_LPF_A0 = 0xBE, PB_LPF_B0 = 0xC0,
 };
 
 // Sample formats the accelerator decodes.
@@ -196,6 +194,8 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
         bool src_none = false;
         u32 ve = 0;
         s32 ve_delta = 0;
+        bool lpf = false; // y = a0 * x + b0 * y1, with a0 and b0 as fractions of 0x8000
+        s32 lpf_y1 = 0, lpf_a0 = 0, lpf_b0 = 0;
         bool running = false;
 
         auto load = [&]() {
@@ -222,6 +222,10 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
             src_none = rd16(pb + PB_SRC_SELECT) == 2;
             ve = rd16(pb + PB_VE_VOL);
             ve_delta = s16(rd16(pb + PB_VE_DELTA));
+            lpf = rd16(pb + PB_LPF_ON) != 0;
+            lpf_y1 = s16(rd16(pb + PB_LPF_YN1));
+            lpf_a0 = rd16(pb + PB_LPF_A0);
+            lpf_b0 = rd16(pb + PB_LPF_B0);
         };
         auto store = [&]() {
             wr16(pb + PB_STATE, running ? 1 : 0);
@@ -233,6 +237,7 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
             wr16(pb + PB_FRAC, u16(frac));
             for (int i = 0; i < 4; ++i) wr16(pb + PB_LAST + 2 * i, u16(hist[i]));
             wr16(pb + PB_VE_VOL, u16(ve));
+            if (lpf) wr16(pb + PB_LPF_YN1, u16(lpf_y1));
         };
 
         load();
@@ -250,10 +255,6 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
                 load();
             }
             if (!running) continue;
-            if (rd16(pb + PB_LPF_ON) != 0) {
-                error = std::string("AX: voice low-pass filter on (not applied by this frame): ") + hex("pb", addr);
-                return false;
-            }
             if (d.format != FMT_ADPCM && d.format != FMT_PCM16 && d.format != FMT_PCM8) {
                 error = std::string("AX: voice sample format not decoded: ") + hex("format", d.format);
                 return false;
@@ -282,6 +283,7 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
                 }
                 s = s32((int64_t(s) * s32(ve)) >> 15);
                 ve = u32(std::clamp(s32(ve) + ve_delta, 0, 0xFFFF));
+                if (lpf) s = lpf_y1 = clamp16(s32((int64_t(s) * lpf_a0 + int64_t(lpf_y1) * lpf_b0) >> 15));
                 out[i] = s;
             }
             if (d.stopped) {
@@ -314,6 +316,15 @@ bool AxFrame::process_voices(u8* ram, u32 ram_size, const u8* aram, u32 aram_siz
         addr = next;
     }
     return true;
+}
+
+bool is_ax_program(const u8* code, u32 bytes) {
+    if (bytes < 0x1800 || bytes > 0x2400 || rd32(code) != 0) return false;
+    for (u32 i = 1; i < 8; ++i)
+        if (rd16(code + 4 * i) != 0x029F || u32(rd16(code + 4 * i + 2)) * 2 >= bytes) return false; // a jump into the program
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (u32 i = 0x20; i < 0x40; ++i) h = (h ^ code[i]) * 0x100000001b3ull;
+    return h == 0x98334FF9D44E0262ull; // set up the processor, clear its registers
 }
 
 bool AxFrame::run(u8* ram, u32 ram_size, const u8* aram, u32 aram_size, u32 list, u32 words, std::string& error) {

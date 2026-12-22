@@ -51,6 +51,10 @@ add_executable(test_si_report si_report.cpp)
 target_include_directories(test_si_report PRIVATE ../src)
 add_test(NAME si_report COMMAND test_si_report)
 
+add_executable(test_ax_voice ax_voice.cpp ../src/gc_ax.cpp)
+target_include_directories(test_ax_voice PRIVATE ../src)
+add_test(NAME ax_voice COMMAND test_ax_voice)
+
 add_executable(test_session_rec session_rec.cpp)
 target_include_directories(test_session_rec PRIVATE ../src)
 add_test(NAME session_rec COMMAND test_session_rec)

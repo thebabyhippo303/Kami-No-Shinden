@@ -40,6 +40,10 @@ class AxFrame {
     bool process_voices(uint8_t* ram, uint32_t ram_size, const uint8_t* aram, uint32_t aram_size, std::string& error);
 };
 
+// Whether an uploaded DSP program is a version of AX: eight jump vectors and then the same opening in every version. The versions differ
+// in length and in where their routines lie. Their command lists are the same, and run() refuses a command it does not know.
+bool is_ax_program(const uint8_t* code, uint32_t bytes);
+
 } // namespace tnrp
 
 #endif // TNRP_GC_AX_H

@@ -1730,17 +1730,12 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
             if (m.rom_param == 0x80F3A002u) m.rom_ucode_len = mail & 0xFFFF;
             if (m.rom_param == 0x80F3D001u) {
                 m.rom_param = 0;
-                // The uploaded microcode, by its fingerprint: only the ones whose
-                // command protocol the host has been checked against. JAudio (Super
-                // Mario Sunshine's jdsp[], 7,392 bytes); AX as Yu-Gi-Oh! The Falsebound
-                // Kingdom uploads it (0x1F20 bytes), as Harvest Moon: A Wonderful
-                // Life does (0x19E0 bytes) and as Power Rangers: Dino Thunder does (0x1EC0 bytes, AX
-                // library of Dec 2 2003) and as Battalion Wars does (0x1F00 bytes, AX library of
-                // Apr 5 2004; its parameter blocks checked there from dumps) (their command lists go through the same
-                // frame, which stops loudly on any command it does not know, and a
-                // voice that turns on the newer low-pass block stops it too).
-                // Anything else is a loud stop that names its fingerprint, never AX
-                // by default.
+                // The uploaded microcode. JAudio by its fingerprint: only versions whose command protocol the host has been
+                // checked against (Super Mario Sunshine, Four Swords Adventures). AX by its structure, because every SDK
+                // release brought another version of it: Harvest Moon: A Wonderful Life (0x19E0 bytes), Yu-Gi-Oh! The Falsebound
+                // Kingdom (0x1F20), Power Rangers: Dino Thunder (0x1EC0, Dec 2 2003), Battalion Wars (0x1F00, Apr 5 2004), Fire
+                // Emblem: Path of Radiance (0x1EA0). Their command lists go through the same frame, which stops loudly on any
+                // command it does not know. Any other program is a loud stop that names its fingerprint.
                 u64 h = 0xcbf29ce484222325ull;
                 const u32 a = m.rom_ucode_addr & 0x01FFFFFFu, n = m.rom_ucode_len;
                 if (u64(a) + n <= kRamSize)
@@ -1748,9 +1743,7 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
                 const bool jaudio_v1 = (n == 0x1CE0 && h == 0x598CD1528550A1E3ull);
                 const bool jaudio_v2 = (n == 0x1D20 && h == 0x9B55E8CB17247F1Cull);  // JAudio 2003 (checked in Four Swords Adventures: 0x81/0x82/0xF355, 0x180 voice stride, 1-word grouped halt)
                 const bool jaudio = jaudio_v1 || jaudio_v2;
-                const bool ax = (n == 0x1F20 && h == 0x78B0D72937588197ull) || (n == 0x19E0 && h == 0x22F550C4A656EDE8ull) ||
-                                (n == 0x1EC0 && h == 0xDF45D3DC67675988ull) ||
-                                (n == 0x1F00 && h == 0x7708BDFA41638A48ull);  // AX library Apr 5 2004 (checked in Battalion Wars)
+                const bool ax = u64(a) + n <= kRamSize && tnrp::is_ax_program(m.ram + a, n);
                 std::fprintf(stderr, "kami-gc: DSP microcode %08x+%x fnv %016llx: %s\n", a, n, (unsigned long long)h,
                              jaudio ? "JAudio" : ax ? "AX" : "unrecognised");
                 if (!jaudio && !ax) m.loud_stop("unrecognised DSP microcode (its fnv above): no handler", n);
