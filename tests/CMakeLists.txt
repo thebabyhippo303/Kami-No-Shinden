@@ -12,6 +12,25 @@ add_executable(test_retrace_wait retrace_wait.cpp)
 target_include_directories(test_retrace_wait PRIVATE ../src)
 add_test(NAME retrace_wait COMMAND test_retrace_wait)
 
+add_executable(test_idle_loop idle_loop.cpp)
+target_include_directories(test_idle_loop PRIVATE ../src)
+add_test(NAME idle_loop COMMAND test_idle_loop)
+
+add_executable(test_bink_track bink_track.cpp)
+target_include_directories(test_bink_track PRIVATE ../src)
+add_test(NAME bink_track COMMAND test_bink_track)
+
+add_executable(test_gp_record gp_record.cpp)
+target_include_directories(test_gp_record PRIVATE ../src)
+add_test(NAME gp_record COMMAND test_gp_record)
+
+find_package(Threads REQUIRED)
+add_executable(test_ram_track ram_track.cpp)
+target_include_directories(test_ram_track PRIVATE ../src)
+target_link_libraries(test_ram_track PRIVATE Threads::Threads)
+add_test(NAME ram_track COMMAND test_ram_track)
+set_tests_properties(ram_track PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(test_gx_preload gx_preload.cpp)
 target_include_directories(test_gx_preload PRIVATE ../src)
 add_test(NAME gx_preload COMMAND test_gx_preload)

@@ -24,6 +24,10 @@ struct RecPad {
     uint8_t l = 0, r = 0;
 };
 
+// Header flags. Guest timing depends on them, so a replay runs the way it was recorded.
+constexpr uint32_t kRecBase = 1u;       // always set
+constexpr uint32_t kRecIdleSkip = 2u;   // the host found and skipped the SDK idle loop
+
 class RollingRamHash {
   public:
     static constexpr uint64_t kSlices = 64;
@@ -85,7 +89,7 @@ class SessionRecorder {
     ~SessionRecorder() { close(); }
 
     bool open(const std::string& path, const std::string& game_id, const std::vector<uint8_t>& initial_card,
-              std::string& error) {
+              std::string& error, uint32_t flags = kRecBase) {
         close();
         f_ = std::fopen(path.c_str(), "wb");
         if (!f_) {
@@ -96,7 +100,7 @@ class SessionRecorder {
         uint8_t gid[8]{};
         std::memcpy(gid, game_id.data(), std::min<size_t>(game_id.size(), 8));
         if (std::fwrite(kMagic, 1, 8, f_) != 8 || std::fwrite(gid, 1, 8, f_) != 8 ||
-            !detail::write_u32_le(f_, uint32_t(initial_card.size())) || !detail::write_u32_le(f_, 1u) ||
+            !detail::write_u32_le(f_, uint32_t(initial_card.size())) || !detail::write_u32_le(f_, flags | kRecBase) ||
             (!initial_card.empty() &&
              std::fwrite(initial_card.data(), 1, initial_card.size(), f_) != initial_card.size())) {
             error = "cannot write session recording header: " + path;
@@ -181,7 +185,12 @@ class SessionReplayer {
             close();
             return false;
         }
-        (void)flags;
+        if (flags & ~(kRecBase | kRecIdleSkip)) {
+            error = "session recording was made by a newer Kami-No-Shinden: " + path;
+            close();
+            return false;
+        }
+        flags_ = flags;
         const size_t gid_len = strnlen(reinterpret_cast<const char*>(gid), 8);
         const std::string rec_gid(reinterpret_cast<const char*>(gid), gid_len);
         if (!expected_game_id.empty() && rec_gid != expected_game_id) {
@@ -210,6 +219,7 @@ class SessionReplayer {
 
     bool is_open() const { return f_ != nullptr; }
     const std::string& game_id() const { return game_id_; }
+    uint32_t flags() const { return flags_; }
     uint64_t fields() const { return fields_; }
     uint64_t checkpoints_ok() const { return checkpoints_ok_; }
     uint64_t checkpoints_bad() const { return checkpoints_bad_; }
@@ -290,6 +300,7 @@ class SessionReplayer {
   private:
     FILE* f_ = nullptr;
     std::string game_id_;
+    uint32_t flags_ = 0;
     uint64_t fields_ = 0;
     uint64_t checkpoints_ok_ = 0;
     uint64_t checkpoints_bad_ = 0;

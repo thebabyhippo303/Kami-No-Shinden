@@ -29,6 +29,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <algorithm>
 #include <array>
+#include <utility>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -68,6 +69,10 @@
 #include <vector>
 
 #include "cpu_abi.h"
+#include "bink_track.h"
+#include "gp_record.h"
+#include "idle_loop.h"
+#include "ram_track.h"
 #include "retrace_wait.h"
 #include "gc_ax.h"
 #include "gc_disc.h"
@@ -88,6 +93,10 @@ extern "C" void kami_android_renderer_loaded(const char* path);
 #endif
 #include "gx_abi.h"
 #include "gx_preload.h"
+#include <cstdio>
+extern "C" {   // a C header without its own guard
+#include "hashi/gc_cheats.h"
+}
 #include "hashi/gc_dev.h"
 
 namespace {
@@ -149,6 +158,7 @@ struct Options {
     std::vector<std::string> rel_cores;  // ID:BASE:BSS:PATH, one lifted core per REL module
     std::vector<std::string> rel_images; // ID:BASE:BSS:PREFIX, a REL image inside the main core (Kit 07 images)
     std::string retrace_wait;            // optional verified VI counter poll
+    std::string movie_pack;              // HD movie pack folder
     std::string idle;                    // ADDR:SDA, the OS idle loop (game profile)
     std::string disc;      // disc image or bare .dol (required)
     std::string eop;       // Eye of Providence library (required, no fallback)
@@ -211,6 +221,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--eop") o.eop = need("--eop");
         else if (a == "--eop-dir") o.eop_dir = need("--eop-dir");
         else if (a == "--texture-pack") o.texture_pack = need("--texture-pack");
+        else if (a == "--movie-pack") o.movie_pack = need("--movie-pack");
         else if (a == "--shader-seed" || a == "--shader-seed-dir") o.shader_seed = need(a.c_str());
         else if (a == "--no-loading-screen") o.no_loading_screen = true;
         else if (a == "--target-fps") {
@@ -251,8 +262,10 @@ Options parse_options(int argc, char** argv) {
                 "  --rel-core ID:BASE:BSS:PATH    a REL module's lifted core in its own file\n"
                 "  --rel-image ID:BASE:BSS:PREFIX a REL module lifted into the main core (BASE=any:CANON_BASE for relocatable)\n"
                 "  --rel-images-file PATH         file of --rel-image specs (one per line, # comments allowed)\n"
-                "  --idle ADDR:SDA   the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
+                "  --movie-pack DIR  HD copies of the game's Bink movies (Eye of Providence movie pack); the game plays its own underneath\n"
+                "  --idle auto|off|ADDR:SDA  the SDK idle loop (SelectThread: lwz rD,SDA(r13); cmplwi rD,0; beq ADDR):\n"
                 "                    guest time moves to the next event while it would spin on an empty run queue\n"
+                "                    (default auto: found in the game's own code; off when it is not there exactly once)\n"
                 "  --retrace-wait PC  verify a retrace counter poll and wait one guest event at a time\n"
                 "  --save-dir DIR    memory-card folder (default saves)\n"
                 "  --card-a FILE     slot A memory-card image (default <save-dir>/<GAMEID>-A.raw)\n"
@@ -436,6 +449,10 @@ class EopSession {
             controls_size_ = sz_fn();
         stream_reset_ = reinterpret_cast<void (*)(void*)>(dlsym(lib_, "sagas_gx_stream_reset"));
         attach_ram_ = reinterpret_cast<decltype(attach_ram_)>(dlsym(lib_, "sagas_gx_graphics_attach_ram"));
+        ram_tracker_ = reinterpret_cast<decltype(ram_tracker_)>(dlsym(lib_, "sagas_gx_ram_tracker"));
+        set_movie_pack_ = reinterpret_cast<decltype(set_movie_pack_)>(dlsym(lib_, "sagas_gx_set_movie_pack"));
+        movie_prepare_ = reinterpret_cast<decltype(movie_prepare_)>(dlsym(lib_, "sagas_gx_movie_prepare"));
+        movie_frame_ = reinterpret_cast<decltype(movie_frame_)>(dlsym(lib_, "sagas_gx_movie_frame"));
         set_texture_pack_ = reinterpret_cast<void (*)(void*, const char*)>(dlsym(lib_, "sagas_gx_set_texture_pack"));
         set_target_fps_ = reinterpret_cast<void (*)(void*, double)>(dlsym(lib_, "sagas_gx_graphics_target_fps"));
         if (set_texture_pack_ && !texture_pack.empty()) set_texture_pack_(nullptr, texture_pack.c_str());
@@ -579,6 +596,20 @@ class EopSession {
     kami::GxPreload preload;
     bool can_restore_preloads() const { return attach_ram_ != nullptr; }
     bool can_load_states() const { return stream_reset_ && gxapi_ && stream_; }
+    // The renderer keeps the parts of guest RAM the game leaves alone on the GPU instead of copying them for every
+    // draw; the tracker tells it when a page is written.
+    bool set_movie_pack(const std::string& dir) {
+        if (!set_movie_pack_ || !movie_frame_ || !gx_) return false;
+        set_movie_pack_(gx_, dir.c_str());
+        return true;
+    }
+    void movie_prepare(const char* name) { if (movie_prepare_ && gx_) movie_prepare_(gx_, name); }
+    void movie_frame(const char* name, int frame) { if (movie_frame_ && gx_) movie_frame_(gx_, name, frame); }
+    bool wants_ram_tracker() const { return ram_tracker_ && gx_; }
+    void track_ram(kami::RamTracker& t) {
+        const kami::RamTrackerAbi abi = t.abi();
+        ram_tracker_(gx_, &abi);
+    }
     void set_hotkey(void (*cb)(void*, int, int), void* user) {
         if (set_hotkey_ && gx_) set_hotkey_(gx_, cb, user);
     }
@@ -702,9 +733,11 @@ class EopSession {
     uint64_t display_copies = 0;                 // EFB -> XFB copies: one per game picture
     uint32_t copy_src_wh = 0, copy_go = 0, copy_dest = 0; // KAMI_TRACE_FIN: the last copy's source size, trigger, destination
     std::atomic<uint32_t> tok_done{0};
-    std::vector<Token> take_tokens() {
-        std::lock_guard<std::mutex> lock(token_mu_);
+    std::vector<Token> take_tokens() { // asked after every slice, nearly always with nothing there: no lock then
         std::vector<Token> out;
+        if (!tokens_waiting_.load(std::memory_order_acquire)) return out;
+        std::lock_guard<std::mutex> lock(token_mu_);
+        tokens_waiting_.store(false, std::memory_order_relaxed);
         out.swap(tokens_);
         return out;
     }
@@ -715,6 +748,7 @@ class EopSession {
         {
             std::lock_guard<std::mutex> lock(e->token_mu_);
             e->tokens_.push_back({token & 0xFFFFu, irq != 0});
+            e->tokens_waiting_.store(true, std::memory_order_release);
         }
         e->tok_done.fetch_add(1, std::memory_order_release);
         std::lock_guard<std::mutex> lock(e->sync_mu_);
@@ -730,6 +764,7 @@ class EopSession {
     std::condition_variable sync_cv_;
     std::mutex token_mu_;
     std::vector<Token> tokens_;
+    std::atomic<bool> tokens_waiting_{false}; // tokens_ is not empty
     // Append one record to the typed stream (the layout of EoP's ngx__put).
     tnrp::NimbusGxCmd* put(uint16_t type, uint32_t size, uint32_t words) {
         tnrp::NimbusGxStream* s = stream_;
@@ -843,6 +878,10 @@ class EopSession {
     void (*stream_reset_)(void*) = nullptr;
     void (*loading_progress_)(void*, const char*, double) = nullptr;
     void (*attach_ram_)(void*, const void*, unsigned) = nullptr;
+    void (*ram_tracker_)(void*, const kami::RamTrackerAbi*) = nullptr;
+    void (*set_movie_pack_)(void*, const char*) = nullptr;
+    void (*movie_prepare_)(void*, const char*) = nullptr;
+    void (*movie_frame_)(void*, const char*, int) = nullptr;
     void (*set_texture_pack_)(void*, const char*) = nullptr;
     void (*set_target_fps_)(void*, double) = nullptr;
     bool two_phase_ = false;
@@ -940,6 +979,7 @@ struct Machine {
     u64 movie_read_field = 0;    // most recent video field that read a movie file (.bik/.thp/.m2v/.sfd)
     bool movie_read_seen = false;
     std::vector<std::pair<u64, u64>> movie_ranges;
+    kami::BinkTracker bink;      // filled when an HD movie pack is given
     u64 idle_skipped = 0;        // guest cycles skipped by the idle-loop skip
     double slept = 0;            // wall seconds spent pacing (sleeping)
     std::vector<Event> events;   // kept unsorted; scanned for the minimum
@@ -1886,6 +1926,8 @@ void di_start(Machine& m) {
     case 0xA8: { // read
         const u64 roff = u64(m.di_regs[3]) << 2;
         const u64 rlen = m.di_regs[4];
+        if (!m.bink.movies.empty())
+            if (const kami::BinkMovie* bm = m.bink.disc_read(roff, m.fields)) m.eop.movie_prepare(bm->name.c_str());
         for (const auto& mr : m.movie_ranges) {
             if (roff < mr.second && roff + rlen > mr.first) {
                 m.movie_read_field = m.fields;
@@ -2036,16 +2078,9 @@ void host_gx_lift(int mode) {
 // The CP link is off (a display list is recording): the bytes go into guest RAM at the PI FIFO write pointer,
 // in 32-byte bursts that wrap from the FIFO's end to its base, as the console's processor interface does.
 void gp_record(Machine& m, u64 value, u8 size) {
-    for (int i = int(size) - 1; i >= 0; --i) {
-        const u32 a = (m.pi_wptr + m.pi_burst) & 0x01FFFFFFu;
-        if (a >= kRamSize) m.loud_stop("display-list byte outside guest RAM", m.pi_wptr + m.pi_burst);
-        m.ram[a] = u8(value >> (8 * i));
-        ++m.dl_bytes;
-        if (++m.pi_burst == 32u) {
-            m.pi_burst = 0;
-            m.pi_wptr = m.pi_wptr == m.pi_end ? m.pi_base : m.pi_wptr + 32u;
-        }
-    }
+    if (!kami::gp_record(m.ram, kRamSize, m.pi_base, m.pi_end, m.pi_wptr, m.pi_burst, value, size))
+        m.loud_stop("display-list byte outside guest RAM", m.pi_wptr + m.pi_burst);
+    m.dl_bytes += size;
 }
 
 void gp_host_store(Machine& m, u64 value, u8 size) {
@@ -3114,6 +3149,12 @@ u64 ext_read(NimbusCPU* cpu, u32 addr, u8 size) {
 }
 void ext_write(NimbusCPU* cpu, u32 addr, u64 value, u8 size) {
     Machine& m = *g_machine;
+    if (addr - 0xCC008000u < 0x400u && !m.opt.trace_mmio) { // the gather pipe: nearly every store that comes here
+        m.slice_extra += kMmioAccessCycles;
+        m.cpu.timebase = m.tb_base + (m.now + m.slice_extra) / kTbRatio;
+        gp_host_store(m, value, size);
+        return;
+    }
     if (addr >= 0x81700000u && addr < 0x81800000u && !m.watch_printed) {
         m.watch_printed = true;
         std::fprintf(stderr, "[watch] write addr=%08x pc=%08x lr=%08x r3=%08x r4=%08x r5=%08x ctr=%08x\n", addr,
@@ -3629,6 +3670,53 @@ int sc_hle_handler(NimbusCPU* cpu, u32 cia) {
 }
 
 // ------------------------------------------------------------- events
+void ensure_dir(const std::string& path); // fwd
+
+// The menu's Cheats page (GameCube Action Replay). The menu owns user/cheats/<GAMEID>.ini and raises cheats_gen when
+// the list changes; the enabled codes are applied once per video field while its master switch is on.
+void cheats_field(Machine& m) {
+    SagasControlsHead* ctl = m.eop.controls();
+    if (!ctl || !m.eop.has_extended_controls()) return;
+    if (m.lan_on || m.rec_active()) { // they would make the two games, or the recording and its replay, differ
+        static bool said = false;
+        if (ctl->cheats_enabled && !std::exchange(said, true))
+            std::fprintf(stderr, "kami-gc: cheats are off during LAN play and session recording/replay\n");
+        return;
+    }
+    static const std::string base = "user/cheats/" + m.disc.game_id();
+    static unsigned loaded = ~0u;
+    static bool was_on = false, status_due = false;
+    if (const unsigned gen = ctl->cheats_gen; gen != loaded) {
+        loaded = gen;
+        ensure_dir("user/cheats");
+        using Ranges = std::vector<std::array<uint32_t, 2>>;
+        static const auto ranges = [](const std::vector<std::pair<uint32_t, uint32_t>>& v) {
+            Ranges r;
+            for (const auto& [a, b] : v) r.push_back({a, b});
+            return r;
+        };
+        static const Ranges code = ranges(m.disc.text_ranges()), data = ranges(m.disc.data_ranges());
+        static_assert(sizeof(Ranges::value_type) == sizeof(uint32_t[2]));
+        const HashiCheatMem mem{m.ram, kRamSize, reinterpret_cast<const uint32_t(*)[2]>(code.data()), int(code.size()),
+                                reinterpret_cast<const uint32_t(*)[2]>(data.data()), int(data.size())};
+        hashi_cheats_load((base + ".ini").c_str(), &mem);
+        hashi_cheats_write_status((base + ".status").c_str());
+        ctl->cheats_ack = gen;
+        if (hashi_cheats_count_active())
+            std::fprintf(stderr, "kami-gc: cheats: %d enabled, master switch %s\n", hashi_cheats_count_active(),
+                         ctl->cheats_enabled ? "on" : "off");
+        status_due = true;
+    }
+    const bool on = ctl->cheats_enabled != 0;
+    if (on && !was_on) status_due = true;
+    was_on = on;
+    hashi_cheats_revert(on); // cheats switched off give back the game constants they changed
+    if (on) {
+        hashi_cheats_run();
+        if (std::exchange(status_due, false)) hashi_cheats_write_status((base + ".status").c_str()); // codes that patch game code are known now
+    }
+}
+
 void fire_events(Machine& m) {
     for (;;) {
         // Find the earliest due event (and the DEC timer).
@@ -3657,6 +3745,9 @@ void fire_events(Machine& m) {
                 ++m.fields;
                 if (m.lan_on) lan_field(m);
                 else if (m.rec_active()) session_field(m);
+                cheats_field(m);
+                if (int frame; !m.bink.movies.empty() && m.bink.step(m.ram, kRamSize, m.fields, frame))
+                    m.eop.movie_frame(frame >= 0 ? m.bink.movie().name.c_str() : nullptr, frame);
                 if (m.opt.status_every && m.fields % m.opt.status_every == 0) {
                     const uint8_t* polled = m.ram_ptr(m.cpu.gpr[31], 2);
                     if (KENV("KAMI_TRACE_FONT")) {
@@ -5281,29 +5372,28 @@ int main(int argc, char** argv) {
 
     if (early_eop) m.eop.loading_progress("Loading GameCube disc executable...", 0.72);
     if (!m.disc.load_dol_into(m.ram, error)) die(error.c_str());
-    if (!opt.idle.empty()) { // the game profile's idle loop, checked against the DOL's own code
-        const size_t c = opt.idle.find(':');
-        if (c == std::string::npos) die("--idle expects ADDR:SDA, got " + opt.idle);
-        const u32 pc = u32(std::strtoul(opt.idle.substr(0, c).c_str(), nullptr, 0));
-        const s32 sda = s32(std::strtol(opt.idle.substr(c + 1).c_str(), nullptr, 0));
-        const uint8_t* q = m.ram_ptr(pc, 12);
-        if (!q || sda < -32768 || sda > 32767) die("--idle: address outside RAM or offset out of range");
-        const u32 w0 = rd32be(q), w1 = rd32be(q + 4), w2 = rd32be(q + 8);
-        const u32 rd = (w0 >> 21) & 31;
-        if (w0 != (0x80000000u | (rd << 21) | (13u << 16) | (u32(sda) & 0xFFFFu)) || // lwz rD,SDA(r13)
-            w1 != (0x28000000u | (rd << 16)) ||                                        // cmplwi rD,0
-            w2 != 0x4182FFF8u)                                                          // beq ADDR
-            die("--idle: the code at that address is not the SDK idle loop (lwz rD,SDA(r13); cmplwi rD,0; beq)");
-        m.idle_pc = pc;
-        m.idle_sda = sda;
-        std::fprintf(stderr, "kami-gc: idle loop %08x (run queue r13%+d)\n", pc, sda);
-    }
     const auto read_word = [&](u32 address, u32& word) {
         const u8* ptr = m.ram_ptr(address, 4);
         if (!ptr) return false;
         word = rd32be(ptr);
         return true;
     };
+    // The SDK idle loop: named by the game's profile, else found in the game's own code.
+    kami::IdleLoop idle;
+    const bool idle_auto = opt.idle.empty() || opt.idle == "auto";
+    if (idle_auto) {
+        idle = kami::IdleLoop::find(m.disc.text_ranges(), read_word);
+        std::fprintf(stderr, idle ? "kami-gc: idle loop %08x (run queue r13%+d), found in the game's code\n"
+                                  : "kami-gc: no single SDK idle loop in the game's code: idle time runs as the game wrote it\n",
+                     idle.pc, idle.sda);
+    } else if (opt.idle != "off") {
+        if (!kami::IdleLoop::parse(opt.idle, idle)) die("--idle expects auto, off or ADDR:SDA, got " + opt.idle);
+        if (!(kami::IdleLoop::decode(idle.pc, read_word) == idle))
+            die("--idle: the code at that address is not the SDK idle loop (lwz rD,SDA(r13); cmplwi rD,0; beq)");
+        std::fprintf(stderr, "kami-gc: idle loop %08x (run queue r13%+d)\n", idle.pc, idle.sda);
+    }
+    m.idle_pc = idle.pc;
+    m.idle_sda = idle.sda;
     kami::RetraceWait retrace;
     if (!opt.retrace_wait.empty()) {
         char* end = nullptr;
@@ -5378,7 +5468,7 @@ int main(int argc, char** argv) {
         static constexpr const char kLanHostProto[] = "kami-gc-lan-v1";
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {
-            std::string o = opt.idle;
+            std::string o = idle ? idle.text() : std::string(); // both sides must skip the same loop
             if (retrace.pc) o += "|retrace=" + std::to_string(retrace.pc);
             for (const auto& s : opt.rel_images) o += "|" + s;
             for (const auto& s : opt.rel_cores) o += "|" + s.substr(0, s.find(':', s.find(':', s.find(':') + 1) + 1));
@@ -5434,6 +5524,10 @@ int main(int argc, char** argv) {
         m.card_path.clear(); // replay uses an isolated in-memory copy of the recorded card
         m.card_dirty = false;
         m.rep_on = true;
+        if (idle_auto && idle && !(m.session_rep.flags() & kami::kRecIdleSkip)) {
+            m.idle_pc = 0; // recorded without the skip: its timing is part of the recording
+            std::fprintf(stderr, "kami-gc: this session was recorded without idle skipping, so it replays without it\n");
+        }
         std::fprintf(stderr, "kami-gc: replaying session %s (%zu KiB recorded memory card)\n",
                      opt.replay_session.c_str(), m.card.size() / 1024);
     } else {
@@ -5442,7 +5536,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "kami-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
         if (!opt.record_session.empty()) {
             std::string rec_err;
-            if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err)) die(rec_err);
+            if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err,
+                                    kami::kRecBase | (m.idle_pc ? kami::kRecIdleSkip : 0u))) die(rec_err);
             m.rec_on = true;
             std::fprintf(stderr, "kami-gc: recording deterministic session -> %s\n", opt.record_session.c_str());
         }
@@ -5484,6 +5579,43 @@ int main(int argc, char** argv) {
     if (!m.eop.finish_loading(m.ram, kRamSize, interactive_loading))
         die("Eye of Providence session failed to open (this port has no other renderer)");
     m.eop.set_game_id(m.disc.game_id());
+    if (!opt.movie_pack.empty()) {
+        for (const auto& f : m.disc.files()) {
+            kami::BinkMovie bm;
+            u8 head[32]{};
+            if (f.is_dir || f.length < sizeof head) continue;
+            m.disc.read_at(f.offset, head, sizeof head);
+            if (!bm.header(head)) continue;
+            bm.name = f.name.substr(f.name.find_last_of('/') + 1);
+            bm.first = f.offset;
+            bm.last = u64(f.offset) + f.length;
+            m.bink.movies.push_back(std::move(bm));
+        }
+        if (!m.eop.set_movie_pack(opt.movie_pack)) m.bink.movies.clear();
+        std::fprintf(stderr, "kami-gc: HD movie pack %s: %zu Bink movies on the disc\n", opt.movie_pack.c_str(), m.bink.movies.size());
+    }
+    kami::RamTracker ram_track; // outlives the renderer's session, which arms pages (m.eop.close below)
+#if defined(__ANDROID__)
+    constexpr bool track_default = false; // not measured on a handheld yet: KAMI_RAM_TRACK=1 turns it on
+#else
+    constexpr bool track_default = true;
+#endif
+    const char* const track_env = KENV("KAMI_RAM_TRACK");
+    if (m.eop.wants_ram_tracker() && (track_env && *track_env ? track_env[0] != '0' : track_default)) {
+        std::vector<u8*> views{m.ram};
+#ifndef _WIN32
+        if (fm::base)
+            for (uintptr_t v : {uintptr_t(0), uintptr_t(0x80000000u), uintptr_t(0xC0000000u)})
+                if (u8* at = reinterpret_cast<u8*>(fm::base + v); at != m.ram) views.push_back(at);
+#endif
+        if (ram_track.start(views, kRamSize)) {
+            m.eop.track_ram(ram_track);
+            std::fprintf(stderr, "kami-gc: guest RAM write tracking on (%zu views): the renderer keeps unchanged memory on the GPU\n",
+                         views.size());
+        } else {
+            std::fprintf(stderr, "kami-gc: guest RAM write tracking is not available here: the renderer copies per draw\n");
+        }
+    }
     if (m.lan) {
         const kami::LanStatus ls = m.lan->status();
         NpStats np{};
@@ -5935,6 +6067,10 @@ int main(int argc, char** argv) {
                  (unsigned long long)m.eop.tap_fifo_bytes, (unsigned long long)m.lift_draws,
                  (unsigned long long)m.lift_spills);
     m.eop.close();
+    if (ram_track.armed())
+        std::fprintf(stderr, "kami-gc: guest RAM write tracking: %llu pages armed, %llu first writes caught\n",
+                     (unsigned long long)ram_track.armed(), (unsigned long long)ram_track.faults());
+    ram_track.stop();
     if (m.session_rec.is_open()) {
         std::fprintf(stderr, "kami-gc: saved session recording (%llu fields, %llu RAM checkpoints)\n",
                      (unsigned long long)m.session_rec.fields(), (unsigned long long)m.session_rec.checkpoints());

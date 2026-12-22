@@ -49,6 +49,8 @@ class Disc {
     const std::vector<FileEntry>& files() const { return files_; }
     // The DOL's executable sections (guest address ranges [first, second)).
     const std::vector<std::pair<uint32_t, uint32_t>>& text_ranges() const { return text_ranges_; }
+    // The DOL's initialised data sections, the same way.
+    const std::vector<std::pair<uint32_t, uint32_t>>& data_ranges() const { return data_ranges_; }
     uint64_t size() const { return image_.size(); }
 
   private:
@@ -68,7 +70,7 @@ class Disc {
         uint32_t file_offset, load_address, length;
     };
     std::vector<Section> sections_;
-    std::vector<std::pair<uint32_t, uint32_t>> text_ranges_;
+    std::vector<std::pair<uint32_t, uint32_t>> text_ranges_, data_ranges_;
     uint32_t bss_address_ = 0;
     uint32_t bss_length_ = 0;
 };

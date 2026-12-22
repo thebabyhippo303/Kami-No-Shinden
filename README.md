@@ -52,7 +52,7 @@
 
 - **Lifted PowerPC core runner:** Executes statically recompiled GameCube `main.dol` and multi-REL (`--rel-image`) native cores produced by [Nimbus Lifter](https://github.com/thebabyhippo303/Nimbus-Lifter) with zero emulation and zero interpreter fallback.
 - **Direct GX typed stream:** Submits typed `NimbusGxCmd` records directly to [Eye of Providence](https://github.com/thebabyhippo303/eye-of-providence) (`libsagas_live_graphics.so`/`.dll`) with zero GX FIFO parsing (`0` FIFO bytes).
-- **Low-overhead timing, idle skipping & multi-REL fastmem:** Amortizes wall-clock polling across guest slices (`-48.5%` SDLThread cycles on Beyblade Snapdragon 865 A/B), latches `SelectThread` idle loops (`--idle ADDR:SDA`) across non-interrupt VI half-lines, supports opt-in verified `--retrace-wait PC` (`6731f6b`, off by default), preserves preloaded TMEM bytes across cold `F5`/`F7` save-state restores (`gx_preload.h`, `8694df3`), and binds per-image VMEM slots + active Direct GX buffers (`66909d0`). Ports default to checked memory (`FASTMEM=0`) on Android (ART `libsigchain` `SIGSEGV` overhead) and Windows x64 (`KUSER_SHARED_DATA` at `0x7ffe0000`).
+- **Low-overhead timing, idle skipping & multi-REL fastmem:** Amortizes wall-clock polling across guest slices (`-48.5%` SDLThread cycles on Beyblade Snapdragon 865 A/B), finds the SDK's `SelectThread` idle loop in the game's own code (`--idle auto`, the default) and latches it across non-interrupt VI half-lines, supports opt-in verified `--retrace-wait PC` (`6731f6b`, off by default), preserves preloaded TMEM bytes across cold `F5`/`F7` save-state restores (`gx_preload.h`, `8694df3`), and binds per-image VMEM slots + active Direct GX buffers (`66909d0`). Ports default to checked memory (`FASTMEM=0`) on Android (ART `libsigchain` `SIGSEGV` overhead) and Windows x64 (`KUSER_SHARED_DATA` at `0x7ffe0000`).
 - **Full GameCube hardware services:** VI (exact half-line display interrupts), PE, CP, SI (1–4 pads + local 2P), EXI (Memory Card Slot A/B + reproducible DejaVu-based IPL font generator), DI/DVD disc image + bounded FST parser (`kami_disc`), DSP/AX/MusyX audio (`gc_ax`), and ARAM.
 - **Cross-platform `KMGL` LAN lockstep:** Deterministic 2-player UDP input lockstep (`KMGL`, auto-scoped by 6-char GameCube disc ID + core/options fingerprint) with memory-card transfer and periodic 24 MiB guest-RAM hash checks across Linux, Windows, and Android. **Both players must use the same disc and matching core build.** A mismatch stops the connection before memory-card transfer.
 - **Android arm64 single-image loader:** Caches `dlopen` handles across multi-REL aliases (saving 100–200 MiB RAM vs. duplicate `memfd` mappings) and exports `kami_host_main` / `kami_android_renderer_loaded` via `android/CMakeLists.txt`.
@@ -146,6 +146,26 @@ leave the registers unchanged, the host advances only to the next scheduled
 event. It checks the instructions, registers, memory and interrupts again
 after every event. The option is off by default and contributes to the LAN
 options fingerprint when enabled.
+
+**Idle skipping.** While every guest thread waits, the SDK's `SelectThread` spins
+on an empty run queue. The host finds that loop in the game's code (it must be
+there exactly once, between calls to `OSEnableInterrupts` and
+`OSDisableInterrupts`) and moves guest time to the next scheduled event.
+`--idle ADDR:SDA` names the loop, `--idle off` runs it as written. A session
+recording notes whether the skip was on; one made without it replays without it.
+In LAN play both sides must skip the same loop, so both need this version.
+
+**Guest RAM write tracking (Linux).** The host tells Eye of Providence which
+4 KiB pages of guest RAM the game writes (`userfaultfd`, `src/ram_track.h`), so
+vertex arrays, display lists and textures the game leaves alone stay on the GPU
+instead of being copied or hashed again. `KAMI_RAM_TRACK=0` turns it off. It is
+off by default on Android and not available on Windows; the renderer then copies
+per draw, with the same picture.
+
+**Cheats and HD movies.** Action Replay codes from the menu's Cheats page
+(`user/cheats/<GAMEID>.ini`) are applied once per field; they are off in LAN play
+and during session recording and replay. `--movie-pack DIR` shows an Eye of
+Providence movie pack in place of the game's own Bink movies, frame for frame.
 
 **Preloaded textures in save states.** A game may upload a texture and
 reuse its source buffer long before the next save. After the first such
