@@ -2291,8 +2291,7 @@ void session_field(Machine& m) {
         std::string err;
         const auto st = m.session_rep.next_field(m.fields, mask, rp, err);
         if (st == kami::SessionReplayer::StepResult::kEof) {
-            // front ends parse this line; no checkpoint is compared, so the counts stay 0
-            std::fprintf(stderr, "kami-gc: session replay complete (%llu fields, 0/0 RAM checkpoints matched)\n",
+            std::fprintf(stderr, "kami-gc: session replay complete (%llu fields)\n",
                          (unsigned long long)m.session_rep.fields());
             m.rep_on = false;
             m.quit = true;
