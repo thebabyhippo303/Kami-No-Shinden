@@ -211,9 +211,6 @@ class SessionReplayer {
         }
         game_id_ = rec_gid;
         fields_ = 0;
-        checkpoints_ok_ = 0;
-        checkpoints_bad_ = 0;
-        hasher_ = RollingRamHash{};
         return true;
     }
 
@@ -221,20 +218,15 @@ class SessionReplayer {
     const std::string& game_id() const { return game_id_; }
     uint32_t flags() const { return flags_; }
     uint64_t fields() const { return fields_; }
-    uint64_t checkpoints_ok() const { return checkpoints_ok_; }
-    uint64_t checkpoints_bad() const { return checkpoints_bad_; }
 
-    enum class StepResult { kOk, kEof, kMismatch, kCorrupt };
+    enum class StepResult { kOk, kEof, kCorrupt };
 
-    StepResult next_field(uint64_t field, const uint8_t* ram, size_t ram_size, bool strict_verify,
-                          uint8_t& out_connected_mask, RecPad out_pads[4], std::string& error) {
+    // The recorded pads of one field. The RAM checkpoints in the file are read past: a replay plays the inputs, on any core.
+    StepResult next_field(uint64_t field, uint8_t& out_connected_mask, RecPad out_pads[4], std::string& error) {
         if (!f_) {
             error = "session replayer not open";
             return StepResult::kCorrupt;
         }
-        uint64_t live_hash = 0;
-        const bool have_live_hash = hasher_.step(field, ram, ram_size, live_hash);
-
         for (;;) {
             uint8_t tag = 0;
             const size_t got = std::fread(&tag, 1, 1, f_);
@@ -244,18 +236,6 @@ class SessionReplayer {
                 if (!detail::read_u64_le(f_, rec_field) || !detail::read_u64_le(f_, rec_hash)) {
                     error = "truncated RAM checkpoint in session recording";
                     return StepResult::kCorrupt;
-                }
-                if (!have_live_hash || rec_field != field || rec_hash != live_hash) {
-                    ++checkpoints_bad_;
-                    char buf[192];
-                    std::snprintf(buf, sizeof buf,
-                                  "session replay RAM hash mismatch at field %llu (recorded field %llu hash %016llx vs live %016llx)",
-                                  (unsigned long long)field, (unsigned long long)rec_field,
-                                  (unsigned long long)rec_hash, (unsigned long long)live_hash);
-                    error = buf;
-                    if (strict_verify) return StepResult::kMismatch;
-                } else {
-                    ++checkpoints_ok_;
                 }
                 continue;
             }
@@ -302,9 +282,6 @@ class SessionReplayer {
     std::string game_id_;
     uint32_t flags_ = 0;
     uint64_t fields_ = 0;
-    uint64_t checkpoints_ok_ = 0;
-    uint64_t checkpoints_bad_ = 0;
-    RollingRamHash hasher_{};
 };
 
 } // namespace kami

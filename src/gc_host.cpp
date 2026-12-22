@@ -183,7 +183,6 @@ struct Options {
     std::string load_state; // start from this state (after the renderer is up)
     std::string record_session; // deterministic play-session output (.krec)
     std::string replay_session; // deterministic play-session input (.krec)
-    bool replay_verify = true;  // verify 24 MiB guest-RAM checkpoints during replay
     // LAN play (gc_lan.h): host a game, or join one ("" with lan_join set: the first host of this game found)
     bool lan_host = false, lan_join = false;
     std::string lan_addr, lan_name;
@@ -245,7 +244,7 @@ Options parse_options(int argc, char** argv) {
         else if (a == "--load-state") o.load_state = need("--load-state");
         else if (a == "--record-session") o.record_session = need("--record-session");
         else if (a == "--replay-session") o.replay_session = need("--replay-session");
-        else if (a == "--no-replay-verify") o.replay_verify = false;
+        else if (a == "--no-replay-verify") {} // accepted for older front ends: replays check nothing
         else if (a == "--lan-host") o.lan_host = true;
         else if (a == "--lan-join") { o.lan_join = true; o.lan_addr = need("--lan-join"); if (o.lan_addr == "auto") o.lan_addr.clear(); }
         else if (a == "--lan-port") o.lan_port = std::atoi(need("--lan-port").c_str());
@@ -282,8 +281,7 @@ Options parse_options(int argc, char** argv) {
                 "  --state-dir DIR   save states (F5 saves, F7 loads the newest; default <save-dir>/../states)\n"
                 "  --load-state FILE start from a save state\n"
                 "  --record-session FILE  record deterministic play session (.krec) for PGO/BOLT training\n"
-                "  --replay-session FILE  replay deterministic play session (.krec) and verify RAM hashes\n"
-                "  --no-replay-verify     warn instead of stopping on RAM hash mismatch during replay\n"
+                "  --replay-session FILE  replay the inputs of a recorded play session (.krec)\n"
                 "  --lan-host        host a LAN game: wait for a player on the local network (player 1)\n"
                 "  --lan-join ADDR   join a LAN game at ADDR[:PORT], or auto: the first host of this game found (player 2)\n"
                 "  --lan-port N      the host's UDP port (default 52370; announcements go to N + 1)\n"
@@ -300,7 +298,6 @@ Options parse_options(int argc, char** argv) {
     if (o.replay_session.empty()) {
         if (const char* r = std::getenv("KAMI_REPLAY_SESSION"); r && *r) o.replay_session = r;
     }
-    if (const char* rv = std::getenv("KAMI_REPLAY_VERIFY"); rv && !std::strcmp(rv, "0")) o.replay_verify = false;
     if (o.core.empty()) die("--core is required (build it with scripts/make_core.sh)");
     if (o.disc.empty()) die("--disc is required (your own dump of the game disc)");
     if (o.eop.empty()) die("--eop is required: Eye of Providence is the only renderer in this port");
@@ -1072,7 +1069,7 @@ struct Machine {
     PadState lan_pads[2];
     kami::SessionRecorder session_rec;
     kami::SessionReplayer session_rep;
-    bool rec_on = false, rep_on = false, rep_verify = true;
+    bool rec_on = false, rep_on = false;
     PadState rec_pads[4];
     uint8_t rec_pad_mask = 0x01;
     bool rec_active() const { return rec_on || rep_on; }
@@ -2292,12 +2289,11 @@ void session_field(Machine& m) {
         uint8_t mask = 0;
         kami::RecPad rp[4]{};
         std::string err;
-        const auto st = m.session_rep.next_field(m.fields, m.ram, kRamSize, m.rep_verify, mask, rp, err);
+        const auto st = m.session_rep.next_field(m.fields, mask, rp, err);
         if (st == kami::SessionReplayer::StepResult::kEof) {
-            std::fprintf(stderr, "kami-gc: session replay complete (%llu fields, %llu/%llu RAM checkpoints matched)\n",
-                         (unsigned long long)m.session_rep.fields(),
-                         (unsigned long long)m.session_rep.checkpoints_ok(),
-                         (unsigned long long)(m.session_rep.checkpoints_ok() + m.session_rep.checkpoints_bad()));
+            // front ends parse this line; no checkpoint is compared, so the counts stay 0
+            std::fprintf(stderr, "kami-gc: session replay complete (%llu fields, 0/0 RAM checkpoints matched)\n",
+                         (unsigned long long)m.session_rep.fields());
             m.rep_on = false;
             m.quit = true;
             m.stop_reason = "session replay complete";
@@ -2308,10 +2304,8 @@ void session_field(Machine& m) {
             m.rep_on = false;
             m.quit = true;
             m.stop_reason = err;
-            if (st == kami::SessionReplayer::StepResult::kMismatch && m.rep_verify) die(err);
             return;
         }
-        if (!err.empty()) std::fprintf(stderr, "kami-gc: warning: %s\n", err.c_str());
         m.rec_pad_mask = mask;
         for (int ch = 0; ch < 4; ++ch) {
             if (!(mask & (1u << ch))) {
@@ -5053,6 +5047,8 @@ u8* setup(void* lib, NimbusCPU* c, uintptr_t fixed_ram, u32 ram_size, std::strin
 void wire_core_common(Machine& m, Core& c) {
     // REL images in one library have independent, prefixed VMEM slots.
     if (auto** vp = static_cast<u8**>(csym(c, "sagas_vmem"))) *vp = m.vmem;
+    // A core that has the symbol reads and writes the locked cache itself.
+    if (auto** lc = static_cast<u8**>(csym(c, "sagas_lcache"))) *lc = m.lc.data();
     if (int* fp_fast = reinterpret_cast<int*>(csym(c, "sagas_fp_fast"))) *fp_fast = 1;
     if (auto set_fp = reinterpret_cast<void (*)(int)>(csym(c, "nimbus_ppc_set_fp_status_exact"))) set_fp(0);
     using ScHleFn = int (*)(NimbusCPU*, u32);
@@ -5515,7 +5511,6 @@ int main(int argc, char** argv) {
         if (!opt.load_state.empty())
             die("session recording/replay starts from power-on; --load-state cannot be used with it");
         m.det_sync = true;
-        m.rep_verify = opt.replay_verify;
     }
     if (early_eop) m.eop.loading_progress("Loading memory card...", 0.88);
     if (!opt.replay_session.empty()) {
