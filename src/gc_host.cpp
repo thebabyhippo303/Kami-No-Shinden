@@ -81,6 +81,7 @@
 #include "core_identity.h"
 #include "si_report.h"
 #include "session_rec.h"
+#include "card_flush.h"
 #include "profile_flush.h"
 #ifdef _WIN32
 #include <cwchar>
@@ -1082,7 +1083,7 @@ struct Machine {
     // EXI memory card (slot A) and IPL (RTC/SRAM/UART).
     std::vector<u8> card;
     std::string card_path;
-    bool card_dirty = false;
+    kami::CardFlush card_flush_state;
     u8 mc_cmd = 0;
     u32 mc_pos = 0, mc_addr = 0;
     u8 mc_buf[128]{};
@@ -1261,15 +1262,12 @@ u32 rtc_seconds_since_2000(u64 guest_cycles) {
     return u32(946684800ull - 946684800ull + guest_cycles / kCpuHz);
 }
 
+void card_mark_dirty(Machine& m, size_t offset, size_t len) {
+    m.card_flush_state.mark(offset, len, m.card.size());
+}
+
 void card_flush(Machine& m) {
-    if (!m.card_dirty || m.card_path.empty()) return;
-    FILE* f = std::fopen(m.card_path.c_str(), "r+b");
-    if (!f) f = std::fopen(m.card_path.c_str(), "wb");
-    if (f) {
-        std::fwrite(m.card.data(), 1, m.card.size(), f);
-        std::fclose(f);
-        m.card_dirty = false;
-    }
+    m.card_flush_state.flush(m.card_path, m.card);
 }
 
 void exi_update_irq(Machine& m) {
@@ -1348,20 +1346,21 @@ void mc_select(Machine& m, bool on) {
     if (!m.card.empty() && m.mc_cmd == 0xF1 && m.mc_pos > 2) {
         const u32 base = (m.mc_addr & (size - 1)) & ~0x1FFFu;
         std::memset(m.card.data() + base, 0xFF, 0x2000);
-        m.card_dirty = true;
+        card_mark_dirty(m, base, 0x2000u);
         m.mc_status |= 0x80; // busy
         m.mc_status &= ~0x01u;
         m.schedule(EV_MC_DONE, m.now + 5000);
     } else if (!m.card.empty() && m.mc_cmd == 0xF4 && m.mc_pos > 2) {
         std::memset(m.card.data(), 0xFF, size);
-        m.card_dirty = true;
+        card_mark_dirty(m, 0u, size);
         m.mc_status &= ~0x80u;
     } else if (!m.card.empty() && m.mc_cmd == 0xF2 && m.mc_pos >= 5) {
+        const u32 sector = (m.mc_addr & (size - 1)) & ~0x1FFu;
         for (u32 i = 0, n = m.mc_pos - 5; i < n; ++i) {
             m.card[m.mc_addr & (size - 1)] = m.mc_buf[i & 127];
             m.mc_addr = (m.mc_addr & ~0x1FFu) | ((m.mc_addr + 1) & 0x1FF);
         }
-        m.card_dirty = true;
+        card_mark_dirty(m, sector, 512u);
         m.mc_status &= ~0x80u;
         m.schedule(EV_MC_DONE, m.now + 5000);
     }
@@ -3050,7 +3049,7 @@ void mmio_write32(Machine& m, u32 addr, u32 v) {
                 if (p && a + len <= m.card.size()) {
                     if (rw == 1) {
                         std::memcpy(m.card.data() + a, p, len);
-                        m.card_dirty = true;
+                        card_mark_dirty(m, a, len);
                     } else {
                         std::memcpy(p, m.card.data() + a, len);
                     }
@@ -3814,7 +3813,6 @@ void fire_events(Machine& m) {
             // the SDK waits for before the next page.
             if (m.mc_irq_switch & 1) m.exi_csr[0] |= 0x2;
             exi_update_irq(m);
-            card_flush(m);
             break;
         case EV_DSP_MAIL:
             if (m.ucode == 4 && (e.arg >> 16) == 0xF355u) { // JAudio: DSP_SYNC, then the mail syncDSP reads
@@ -4060,6 +4058,7 @@ void use_core_gx(Machine& m, size_t next); // fwd
 
 // Between dispatches: the renderer has executed every request published so far (gx_flush raised them).
 bool save_state(Machine& m) {
+    card_flush(m);
     m.eop.sync();
     std::vector<u8> buf;
     buf.reserve(kRamSize + m.aram.size() + (1u << 20));
@@ -4195,7 +4194,8 @@ bool card_load(Machine& m, const std::string& path) {
     // Factory-format a 16 Mbit (2 MiB) card, like a new card.
     m.card.assign(2u << 20, 0xFF);
     hashi_mc_format(m.card.data(), u32(m.card.size()), (u64(rtc_seconds_since_2000(m.now)) + 946684800ull) * 40500000ull);
-    m.card_dirty = true;
+    card_mark_dirty(m, 0u, m.card.size());
+    m.card_flush_state.flush(path, m.card);
     return true;
 }
 
@@ -5516,7 +5516,7 @@ int main(int argc, char** argv) {
         std::string rep_err;
         if (!m.session_rep.open(opt.replay_session, m.disc.game_id(), m.card, rep_err)) die(rep_err);
         m.card_path.clear(); // replay uses an isolated in-memory copy of the recorded card
-        m.card_dirty = false;
+        m.card_flush_state.reset();
         m.rep_on = true;
         if (idle_auto && idle && !(m.session_rep.flags() & kami::kRecIdleSkip)) {
             m.idle_pc = 0; // recorded without the skip: its timing is part of the recording
@@ -5684,6 +5684,7 @@ int main(int argc, char** argv) {
         if (do_poll) {
             slices_since_poll = 0;
             paused_hold = false;
+            if (m.card_flush_state.dirty) m.card_flush_state.flush_if_due(m.card_path, m.card);
             if (m.eop.closed()) {
                 m.quit = true;
                 m.stop_reason = "renderer window closed";
@@ -5728,6 +5729,7 @@ int main(int argc, char** argv) {
             }
             if (!m.lan_on && !m.rep_on && ctl && ctl->paused) {
                 if (!paused_hold) {
+                    card_flush(m);
                     flush_core_pgo_profiles(m, true);
                 }
                 paused_hold = true;

@@ -59,6 +59,10 @@ add_executable(test_profile_flush profile_flush.cpp)
 target_include_directories(test_profile_flush PRIVATE ../src)
 add_test(NAME profile_flush COMMAND test_profile_flush)
 
+add_executable(test_card_flush card_flush.cpp)
+target_include_directories(test_card_flush PRIVATE ../src)
+add_test(NAME card_flush COMMAND test_card_flush)
+
 add_executable(test_cadence cadence.cpp)
 target_include_directories(test_cadence PRIVATE ../src)
 add_test(NAME cadence COMMAND test_cadence)
