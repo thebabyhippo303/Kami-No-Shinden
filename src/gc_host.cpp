@@ -658,7 +658,7 @@ class EopSession {
             if (sh.cp_ok[r]) {
                 tnrp::NimbusGxCmd* c = put(tnrp::kGxCp, 6u, 0u);
                 c->a = r;
-                c->b = sh.cp[r];
+                c->b = stream_->cp[r] = sh.cp[r]; // the core takes the vertex format of a draw without GXBegin from here
             }
         for (u32 a = 0; a < 0x1100u;) {
             if (!sh.xf_ok[a]) { ++a; continue; }
@@ -2102,6 +2102,7 @@ void gp_host_store(Machine& m, u64 value, u8 size) {
         } else {
             const Core& c = m.cores[m.active_core];
             if (c.spill) c.spill();
+            if (m.gx_draw_open && *m.gx_draw_open) host_gx_lift(0); // a draw the game opened itself, seen only now
         }
     }
     if (*m.gp_n + size > kGpBufBytes)
