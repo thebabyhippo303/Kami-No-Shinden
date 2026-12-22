@@ -78,6 +78,7 @@
 #include "gc_disc.h"
 #include "gc_lan.h"
 #include "cadence.h"
+#include "console_clock.h"
 #include "core_identity.h"
 #include "si_report.h"
 #include "replay_proof.h"
@@ -1051,7 +1052,7 @@ struct Machine {
     bool dec_armed = false;
     bool dec_pending = false;      // expired while EE was off: taken once EE is on
     u64 dec_deadline = 0;
-    u64 tb_base = 0;               // timebase at guest cycle 0 (OSTime of power-on)
+    u64 tb_base = 0;               // timebase at guest cycle 0: when the console was switched on, counted from 2000-01-01
     u64 slice_extra = 0;           // cycles the current dispatch spent stalled on device registers
     std::array<u8, kLcSize> lc{};  // locked-cache contents
     std::vector<u8> vmem_owned;    // backing store for portable (no-fastmem) cores' 32 MiB VMEM window
@@ -1263,11 +1264,9 @@ struct Machine {
 };
 
 // ------------------------------------------------------------- helpers
-u32 rtc_seconds_since_2000(u64 guest_cycles) {
-    // 2000-01-01 00:00:00 UTC .. guest elapsed. One guest second is one
-    // real second at full speed; the IPL RTC is only ever read for the
-    // card/SRAM timestamps, so any consistent clock is acceptable here.
-    return u32(946684800ull - 946684800ull + guest_cycles / kCpuHz);
+// The console's clock: when it was switched on (Machine::tb_base) and the guest time since then.
+u32 rtc_seconds_since_2000(const Machine& m) {
+    return u32(m.tb_base / (kCpuHz / kTbRatio) + m.now / kCpuHz);
 }
 
 void card_mark_dirty(Machine& m, size_t offset, size_t len) {
@@ -1392,7 +1391,7 @@ u8 ipl_byte(Machine& m, u8 in) {
             if (KENV("KAMI_TRACE_IPL"))
                 std::fprintf(stderr, "[ipl] cmd=%08x wr=%d addr=%06x t=%.4f\n", m.ipl_cmd, (m.ipl_cmd >> 31) & 1,
                              (m.ipl_cmd >> 6) & 0x1FFFFFFu, double(m.now) / double(kCpuHz));
-            wr32be(m.sram, rtc_seconds_since_2000(m.now));
+            wr32be(m.sram, rtc_seconds_since_2000(m));
             if (m.card.size() >= 20) {
                 u8 flash_id[12];
                 u8 checksum = 0;
@@ -4205,7 +4204,7 @@ bool card_load(Machine& m, const std::string& path) {
     }
     // Factory-format a 16 Mbit (2 MiB) card, like a new card.
     m.card.assign(2u << 20, 0xFF);
-    hashi_mc_format(m.card.data(), u32(m.card.size()), (u64(rtc_seconds_since_2000(m.now)) + 946684800ull) * 40500000ull);
+    hashi_mc_format(m.card.data(), u32(m.card.size()), (u64(rtc_seconds_since_2000(m)) + 946684800ull) * 40500000ull);
     card_mark_dirty(m, 0u, m.card.size());
     m.card_flush_state.flush(path, m.card);
     return true;
@@ -5437,6 +5436,12 @@ int main(int argc, char** argv) {
         std::memcpy(m.sram + 4, defaults, 64);
     }
 
+    // The console's clock when it is switched on: the user's own time. Games date their saves with it and seed their random numbers
+    // from it, so a replay starts at the moment its recording did, both consoles in LAN play start at the host's, and runs of a set
+    // length, which are compared with each other, always start at 2000-01-01.
+    uint64_t clock = opt.frames ? 0 : kami::local_seconds_since_2000();
+    const auto switch_on = [&] { m.tb_base = clock * (kCpuHz / kTbRatio); };
+
     // Memory card slot A.
     ensure_dir(opt.save_dir);
     static kami::Lan lan;
@@ -5472,7 +5477,7 @@ int main(int argc, char** argv) {
                 die("LAN: missing core build ID. Rebuild the game core on both devices with the same recipe.");
         }
         id.core = core_id.value;
-        static constexpr const char kLanHostProto[] = "kami-gc-lan-v1";
+        static constexpr const char kLanHostProto[] = "kami-gc-lan-v2";
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {
             std::string o = idle ? idle.text() : std::string(); // both sides must skip the same loop
@@ -5500,7 +5505,7 @@ int main(int argc, char** argv) {
             }
         }
         std::string why;
-        if (!lan.start(cfg, id, card, why)) die(why.c_str());
+        if (!lan.start(cfg, id, card, clock, why)) die(why.c_str());
         if (!cfg.host) { // the joiner plays on a session copy of the host's card; its own card is not touched
             opt.mc_a = opt.save_dir + "/lan-session-" + m.disc.game_id() + "-A.raw";
             std::remove(opt.mc_a.c_str());
@@ -5528,6 +5533,8 @@ int main(int argc, char** argv) {
     if (!opt.replay_session.empty()) {
         std::string rep_err;
         if (!m.session_rep.open(opt.replay_session, m.disc.game_id(), m.card, rep_err)) die(rep_err);
+        clock = m.session_rep.clock();
+        switch_on();
         m.card_path.clear(); // replay uses an isolated in-memory copy of the recorded card
         m.card_flush_state.reset();
         m.rep_on = true;
@@ -5543,12 +5550,13 @@ int main(int argc, char** argv) {
                      opt.replay_session.c_str(), m.card.size() / 1024);
     } else {
         m.card_path = opt.mc_a.empty() ? (opt.save_dir + "/" + m.disc.game_id() + "-A.raw") : opt.mc_a;
+        switch_on();                    // a new card is dated too
         card_load(m, m.card_path);
         std::fprintf(stderr, "kami-gc: memory card A: %s (%zu KiB)\n", m.card_path.c_str(), m.card.size() / 1024);
         if (!opt.record_session.empty()) {
             std::string rec_err;
             if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err,
-                                    kami::kRecBase | (m.idle_pc ? kami::kRecIdleSkip : 0u))) die(rec_err);
+                                    kami::kRecBase | (m.idle_pc ? kami::kRecIdleSkip : 0u), clock)) die(rec_err);
             m.rec_on = true;
             std::fprintf(stderr, "kami-gc: recording deterministic session -> %s\n", opt.record_session.c_str());
         }
@@ -5575,7 +5583,6 @@ int main(int argc, char** argv) {
     // Boot registers the IPL leaves for the DOL entry (disc number in r3
     // is the convention the SDK _start expects; 0 = first disc).
     m.cpu.gpr[3] = 0;
-    m.tb_base = u64(rtc_seconds_since_2000(0)) * (kCpuHz / kTbRatio); // OSTime counts from 2000-01-01
     m.cpu.timebase = m.tb_base;
     m.module->restore(&m.cpu);
 

@@ -27,6 +27,7 @@ struct RecPad {
 // Header flags. Guest timing depends on them, so a replay runs the way it was recorded.
 constexpr uint32_t kRecBase = 1u;       // always set
 constexpr uint32_t kRecIdleSkip = 2u;   // the host found and skipped the SDK idle loop
+constexpr uint32_t kRecClock = 4u;      // the console's clock at power-on follows the flags. Without it, it was 2000-01-01
 
 class RollingRamHash {
   public:
@@ -89,7 +90,7 @@ class SessionRecorder {
     ~SessionRecorder() { close(); }
 
     bool open(const std::string& path, const std::string& game_id, const std::vector<uint8_t>& initial_card,
-              std::string& error, uint32_t flags = kRecBase) {
+              std::string& error, uint32_t flags = kRecBase, uint64_t clock = 0) {
         close();
         f_ = std::fopen(path.c_str(), "wb");
         if (!f_) {
@@ -100,7 +101,8 @@ class SessionRecorder {
         uint8_t gid[8]{};
         std::memcpy(gid, game_id.data(), std::min<size_t>(game_id.size(), 8));
         if (std::fwrite(kMagic, 1, 8, f_) != 8 || std::fwrite(gid, 1, 8, f_) != 8 ||
-            !detail::write_u32_le(f_, uint32_t(initial_card.size())) || !detail::write_u32_le(f_, flags | kRecBase) ||
+            !detail::write_u32_le(f_, uint32_t(initial_card.size())) ||
+            !detail::write_u32_le(f_, flags | kRecBase | (clock ? kRecClock : 0u)) || (clock && !detail::write_u64_le(f_, clock)) ||
             (!initial_card.empty() &&
              std::fwrite(initial_card.data(), 1, initial_card.size(), f_) != initial_card.size())) {
             error = "cannot write session recording header: " + path;
@@ -185,12 +187,18 @@ class SessionReplayer {
             close();
             return false;
         }
-        if (flags & ~(kRecBase | kRecIdleSkip)) {
+        if (flags & ~(kRecBase | kRecIdleSkip | kRecClock)) {
             error = "session recording was made by a newer Kami-No-Shinden: " + path;
             close();
             return false;
         }
         flags_ = flags;
+        clock_ = 0;
+        if ((flags & kRecClock) && !detail::read_u64_le(f_, clock_)) {
+            error = "truncated session recording: " + path;
+            close();
+            return false;
+        }
         const size_t gid_len = strnlen(reinterpret_cast<const char*>(gid), 8);
         const std::string rec_gid(reinterpret_cast<const char*>(gid), gid_len);
         if (!expected_game_id.empty() && rec_gid != expected_game_id) {
@@ -217,6 +225,7 @@ class SessionReplayer {
     bool is_open() const { return f_ != nullptr; }
     const std::string& game_id() const { return game_id_; }
     uint32_t flags() const { return flags_; }
+    uint64_t clock() const { return clock_; }       // seconds since 2000-01-01 when the console was switched on
     uint64_t fields() const { return fields_; }
 
     enum class StepResult { kOk, kEof, kCorrupt };
@@ -281,6 +290,7 @@ class SessionReplayer {
     FILE* f_ = nullptr;
     std::string game_id_;
     uint32_t flags_ = 0;
+    uint64_t clock_ = 0;
     uint64_t fields_ = 0;
 };
 

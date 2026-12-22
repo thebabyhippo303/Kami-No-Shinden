@@ -220,7 +220,7 @@ bool Lan::recv_one(int wait_ms, std::vector<uint8_t>& pkt, bool any_sender) {
     return true;
 }
 
-bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t>& card, std::string& error) {
+bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t>& card, uint64_t& clock, std::string& error) {
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -293,6 +293,7 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
             w.u8(uint8_t(cfg_.delay));
             w.u32(uint32_t(card.size()));
             w.u64(lan_fingerprint(card.data(), card.size()));
+            w.u64(clock);
             w.text(cfg_.name, 32);
             send(w.b);
         };
@@ -420,9 +421,11 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
                 cfg_.delay = r.u8();
                 const uint32_t size = r.u32();
                 card_hash = r.u64();
+                const uint64_t host_clock = r.u64();
                 const std::string name = r.text(32);
                 if (!r.ok) continue;
                 if (!name.empty()) peer_name_ = name;
+                clock = host_clock;
                 card.assign(size, 0);
                 chunks = (size + kChunk - 1) / kChunk;
                 got.assign(chunks, 0);

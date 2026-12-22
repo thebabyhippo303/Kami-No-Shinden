@@ -58,8 +58,9 @@ class Lan {
     Lan& operator=(const Lan&) = delete;
 
     // The handshake, before the game starts. Host: announce, wait for a joiner whose identity matches, send `card`
-    // (may be empty: no card yet). Join: find or contact the host, receive its card into `card`. Blocks.
-    bool start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t>& card, std::string& error);
+    // (may be empty: no card yet) and `clock`, the console's clock at power-on. Join: find or contact the host,
+    // receive both. Blocks.
+    bool start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t>& card, uint64_t& clock, std::string& error);
 
     // At the start of field `field`: this device's pad in, the pair for the field out ([0] the host's, [1] the
     // joiner's). Blocks until the other device's sample is there. False when the session ended (error says why).
