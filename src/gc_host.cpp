@@ -3904,6 +3904,11 @@ constexpr u32 kStateVersion = 1;
 // Version 2 adds exactly one 1 MiB TMEM image. Games without preloads keep
 // writing version 1, and an existing v1 file can still be read.
 constexpr u32 kPreloadStateVersion = 2;
+// Version 3 keeps the GPU reports that are on their way: a token (GXSetDrawSync) is raised kTokenLagCycles after its
+// command, and a draw-done waits behind it. The renderer has done both by then and does not report them again, so a game
+// that was waiting for one waited forever after a load. Saves with nothing on its way keep writing version 1 or 2.
+constexpr u32 kReportStateVersion = 3;
+constexpr u32 kMaxStateTokens = 4096;
 std::atomic<bool> g_state_save{false}, g_state_load{false};
 std::string g_state_load_path; // empty: the newest state (set before g_state_load)
 bool g_pace_reset = false;     // guest time moved under the pacing and the overlay's counters
@@ -4073,24 +4078,48 @@ void ensure_dir(const std::string& path); // fwd
 void use_core_gx(Machine& m, size_t next); // fwd
 
 // Between dispatches: the renderer has executed every request published so far (gx_flush raised them).
+struct StateReports {
+    u8 draw_done = 0, preload = 0;
+    std::vector<EopSession::Token> tokens;
+    void fields(StateIO& io) {
+        u32 n = u32(tokens.size());
+        io.pod(draw_done); io.pod(preload); io.pod(n);
+        if (n > kMaxStateTokens) { io.ok = false; return; }
+        tokens.resize(n);
+        for (auto& t : tokens) { io.pod(t.value); io.pod(t.irq); io.pod(t.at); }
+    }
+};
+
 bool save_state(Machine& m) {
     card_flush(m);
     m.eop.sync();
+    if (!m.det_sync) { // here a report counts as soon as the renderer makes it: take the last ones now
+        m.gpu_wait_s += m.eop.wait_executed();
+        pe_poll(m);
+    }
+    StateReports reports;
+    reports.preload = !m.eop.preload.bytes.empty();
+    if (m.det_sync) {
+        reports.draw_done = m.eop.fin_req != m.det_fin_raised;
+        reports.tokens.assign(m.eop.host_tokens.begin(), m.eop.host_tokens.end());
+    }
+    const bool on_their_way = reports.draw_done || !reports.tokens.empty();
     std::vector<u8> buf;
     buf.reserve(kRamSize + m.aram.size() + (1u << 20));
     StateIO io{true, buf};
     char magic[8];
     std::memcpy(magic, kStateMagic, 8);
     io.raw(magic, 8);
-    u32 version = m.eop.preload.bytes.empty() ? kStateVersion : kPreloadStateVersion;
+    u32 version = on_their_way ? kReportStateVersion : reports.preload ? kPreloadStateVersion : kStateVersion;
     io.pod(version);
     char game[8]{};
     std::memcpy(game, m.module->game, 8);
     io.raw(game, 8);
     u64 fp = state_core_fingerprint(m);
     io.pod(fp);
+    if (on_their_way) reports.fields(io);
     state_fields(m, io);
-    if (version == kPreloadStateVersion) io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
+    if (reports.preload) io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
     const std::string dir = state_dir(m);
     ensure_dir(dir);
     char stamp[32];
@@ -4140,10 +4169,13 @@ bool load_state(Machine& m, std::string path) {
     io.pod(version);
     io.raw(game, 8);
     io.pod(fp);
+    StateReports reports;
+    if (version == kReportStateVersion) reports.fields(io);
+    else reports.preload = version == kPreloadStateVersion;
     const char* why = !io.ok || std::memcmp(magic, kStateMagic, 8) ? "not a state of this port"
-                      : version != kStateVersion && version != kPreloadStateVersion ? "made by another state version"
-                      : version == kPreloadStateVersion && !m.eop.can_restore_preloads() ? "renderer lacks texture preload restore"
-                      : version == kPreloadStateVersion && buf.size() < io.pos + kami::GxPreload::size ? "short texture state"
+                      : version < kStateVersion || version > kReportStateVersion ? "made by another state version"
+                      : reports.preload && !m.eop.can_restore_preloads() ? "renderer lacks texture preload restore"
+                      : reports.preload && buf.size() < io.pos + kami::GxPreload::size ? "short texture state"
                       : std::memcmp(game, m.module->game, 6)         ? "made for another game"
                       : fp != state_core_fingerprint(m)              ? "made with another lift of the game (states belong to one core)"
                                                                      : nullptr;
@@ -4154,7 +4186,7 @@ bool load_state(Machine& m, std::string path) {
     m.eop.sync();
     m.eop.wait_executed();
     state_fields(m, io);
-    if (version == kPreloadStateVersion) {
+    if (reports.preload) {
         m.eop.preload.bytes.resize(kami::GxPreload::size);
         io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
     } else {
@@ -4163,11 +4195,22 @@ bool load_state(Machine& m, std::string path) {
     if (!io.ok || io.pos != buf.size()) m.loud_stop("save state truncated or malformed while loading", u32(io.pos));
     m.module->restore(&m.cpu);
     use_core_gx(m, m.active_core);
-    // The renderer's draw-done and token reports only count on; everything published so far has been raised.
+    // The renderer's draw-done and token reports only count on. Everything published so far has been raised, except the
+    // reports that were on their way when the state was made: those come at the time they were due.
     m.eop.take_tokens();
-    m.eop.host_tokens.clear();
+    m.eop.host_tokens.assign(reports.tokens.begin(), reports.tokens.end());
     m.pe_finish_seen = m.eop.finish_done.load();
-    m.det_fin_raised = m.eop.fin_req;
+    m.det_fin_raised = m.eop.fin_req - reports.draw_done;
+    if (!m.det_sync) { // no due time in this mode: all of them now
+        for (const auto& t : reports.tokens) {
+            m.pe_token = u16(t.value);
+            if (t.irq) m.pe_ctrl |= 0x4;
+        }
+        if (reports.draw_done) m.pe_ctrl |= 0x8;
+        m.eop.host_tokens.clear();
+        m.det_fin_raised = m.eop.fin_req;
+        pe_update_irq(m);
+    }
     m.eop.reload_registers();
     m.picture_hold.state_loaded(m.eop.display_copies, m.fields);
     g_pace_reset = true;

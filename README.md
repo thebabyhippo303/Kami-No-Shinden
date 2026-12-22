@@ -180,6 +180,11 @@ state with damaged text, start from an in-game save and make a fresh state.
 last whole picture stays on the screen until the game has drawn a new one from
 start to end (`src/picture_hold.h`).
 
+**Graphics reports in save states.** A game can wait until the graphics chip has
+reached a mark (`GXSetDrawSync`) or finished drawing. The report comes a moment
+after the command. A state made in between keeps it (format version 3), and it is
+raised when it is due. All other states are still written as version 1 or 2.
+
 Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-image`, `--idle`, `--disc`, `--eop`, `--eop-dir`, `--save-dir`, `--lan-host`, `--lan-join`, etc.).
 
 ---
