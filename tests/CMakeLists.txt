@@ -73,3 +73,7 @@ add_test(NAME cadence COMMAND test_cadence)
 add_executable(test_console_clock console_clock.cpp)
 target_include_directories(test_console_clock PRIVATE ../src)
 add_test(NAME console_clock COMMAND test_console_clock)
+
+add_executable(test_picture_hold picture_hold.cpp)
+target_include_directories(test_picture_hold PRIVATE ../src)
+add_test(NAME picture_hold COMMAND test_picture_hold)

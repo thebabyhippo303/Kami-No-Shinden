@@ -176,6 +176,10 @@ have made no preloads continue to write version 1. The loader still reads
 version 1, but those files lack the original upload bytes. For a legacy
 state with damaged text, start from an in-game save and make a fresh state.
 
+**The screen after a load.** A state is taken in the middle of a picture. The
+last whole picture stays on the screen until the game has drawn a new one from
+start to end (`src/picture_hold.h`).
+
 Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-image`, `--idle`, `--disc`, `--eop`, `--eop-dir`, `--save-dir`, `--lan-host`, `--lan-join`, etc.).
 
 ---

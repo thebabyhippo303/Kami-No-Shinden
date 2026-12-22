@@ -83,6 +83,7 @@
 #include "si_report.h"
 #include "replay_proof.h"
 #include "session_rec.h"
+#include "picture_hold.h"
 #include "card_flush.h"
 #include "profile_flush.h"
 #ifdef _WIN32
@@ -1010,6 +1011,7 @@ struct Machine {
     // VI.
     bool vi_started = false;
     u32 xfb_address = 0;
+    kami::PictureHold picture_hold; // after a state load: the screen keeps its last whole picture
     u32 vi_half_line = 0;
 
     // Direct GX typed stream state (no FIFO bytes are sent to the renderer).
@@ -2203,7 +2205,8 @@ void vi_present(Machine& m) {
     }
     m.draws_at_present = m.lift_draws;
     m.xfb_address = vi_xfb_top(m);
-    if (m.xfb_address) m.eop.present(m.xfb_address);
+    if (m.picture_hold.holds(m.eop.display_copies, m.fields)) m.eop.publish();
+    else if (m.xfb_address) m.eop.present(m.xfb_address);
     m.eop.frame_count(m.fields);
 }
 
@@ -4166,6 +4169,7 @@ bool load_state(Machine& m, std::string path) {
     m.pe_finish_seen = m.eop.finish_done.load();
     m.det_fin_raised = m.eop.fin_req;
     m.eop.reload_registers();
+    m.picture_hold.state_loaded(m.eop.display_copies, m.fields);
     g_pace_reset = true;
     std::fprintf(stderr, "kami-gc: state loaded, field %llu: %s\n", (unsigned long long)m.fields, path.c_str());
     return true;
