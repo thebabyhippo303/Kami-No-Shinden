@@ -2344,9 +2344,11 @@ PadState current_pad(const Machine& m, int ch) {
     return pad;
 }
 
-void si_fill_pad_report(Machine& m, int ch, uint8_t dst[8]) {
+void si_fill_pad_report(Machine& m, int ch, u32 mode, uint8_t dst[8]) {
     const PadState pad = current_pad(m, ch);
     kami::si_pack_mode3_bytes(pad.buttons, pad.x, pad.y, pad.cx, pad.cy, pad.l, pad.r, dst);
+    const u32 lo = kami::si_analog_word(mode, u32(dst[4]) << 24 | u32(dst[5]) << 16 | u32(dst[6]) << 8 | dst[7], pad.buttons);
+    for (int i = 0; i < 4; ++i) dst[4 + i] = uint8_t(lo >> (24 - 8 * i));
 }
 
 bool si_pad_present(const Machine& m, int ch) {
@@ -2385,7 +2387,7 @@ void si_transfer(Machine& m) {
         set_buf(0, 0x09); set_buf(1, 0x00); set_buf(2, 0x00);
     } else if (cmd == 0x40) {
         uint8_t report[8];
-        si_fill_pad_report(m, int(ch), report);
+        si_fill_pad_report(m, int(ch), buf_byte(1), report); // the command is 40, the analog mode, the rumble motor
         for (int i = 0; i < 8; ++i) set_buf(i, report[i]);
     } else if (cmd == 0x41 || cmd == 0x42) {
         static const uint8_t origin[10] = {0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0x1F, 0x1F, 0, 0};
@@ -2407,10 +2409,9 @@ void si_poll(Machine& m) {
             continue;
         }
         // Poll answer into SICxINBUFH/L (0xCC006404/08 + ch*12) in the
-        // analog mode the game set in SICxOUTBUF (0x00400300 | mode << 8).
+        // analog mode the game set in SICxOUTBUF (0x00400000 | mode << 8).
         const u32 out = (u32(m.mmio[(0x6400 + ch * 12) / 2]) << 16) | m.mmio[(0x6402 + ch * 12) / 2];
         const u32 mode = (out >> 8) & 7u;
-        if (mode != 3) m.loud_stop("SI poll in an analog mode other than 3", out);
         PadState pad = current_pad(m, ch);
         if (ch == 0) {
             // Replay: KAMI_PAD_REPLAY=FILE of "FIELD BUTTONS X Y" lines (as
@@ -2462,6 +2463,7 @@ void si_poll(Machine& m) {
         }
         u32 hi = 0, lo = 0;
         kami::si_pack_mode3_words(pad.buttons, pad.x, pad.y, pad.cx, pad.cy, pad.l, pad.r, hi, lo);
+        lo = kami::si_analog_word(mode, lo, pad.buttons);
         m.mmio[(0x6404 + ch * 12) / 2] = u16(hi >> 16);
         m.mmio[(0x6406 + ch * 12) / 2] = u16(hi);
         m.mmio[(0x6408 + ch * 12) / 2] = u16(lo >> 16);

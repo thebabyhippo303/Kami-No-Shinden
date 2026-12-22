@@ -44,4 +44,19 @@ inline void si_pack_mode3_bytes(u32 buttons, int32_t x, int32_t y, int32_t cx, i
     out[7] = uint8_t(lo);
 }
 
+// The second word of a report in the analog mode the game asked for (the middle byte of its 0x40 command). Mode 3 carries the C-stick and
+// both triggers in full, and lo3 is that word. The other modes shorten some of them to four bits to make room for how hard A and B are
+// pressed, which a normal controller only knows as pressed or not.
+inline u32 si_analog_word(u32 mode, u32 lo3, u32 buttons) {
+    const u32 cx = lo3 >> 24, cy = (lo3 >> 16) & 0xFFu, l = (lo3 >> 8) & 0xFFu, r = lo3 & 0xFFu;
+    const u32 a = buttons & kSiPadA ? 0xFFu : 0u, b = buttons & kSiPadB ? 0xFFu : 0u;
+    switch (mode & 7u) {
+    case 1: return (cx >> 4) << 28 | (cy >> 4) << 24 | l << 16 | r << 8 | (a >> 4) << 4 | b >> 4;
+    case 2: return (cx >> 4) << 28 | (cy >> 4) << 24 | (l >> 4) << 20 | (r >> 4) << 16 | a << 8 | b;
+    case 3: return lo3;
+    case 4: return cx << 24 | cy << 16 | a << 8 | b;
+    default: return cx << 24 | cy << 16 | (l >> 4) << 12 | (r >> 4) << 8 | (a >> 4) << 4 | b >> 4; // 0, and 5 to 7 are the same
+    }
+}
+
 } // namespace kami

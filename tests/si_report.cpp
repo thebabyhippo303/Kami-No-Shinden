@@ -33,4 +33,17 @@ int main() {
 
     kami::si_pack_mode3_bytes(kami::kSiPadR | kami::kSiPadA, 0, 0, 0, 0, 0, 255, raw);
     check(raw[0] == 0x01 && raw[1] == (0x80u | 0x20u) && raw[7] == 255, "R+A charge chord");
+
+    // The analog modes, read back the way a game's PAD library reads them. C-stick 0xA8 / 0x58, L 0xC8, R 0x3F, A pressed.
+    kami::si_pack_mode3_words(kami::kSiPadA, 0, 0, 40, -40, 200, 63, hi, lo);
+    const auto word = [&](u32 mode) { return kami::si_analog_word(mode, lo, kami::kSiPadA); };
+    check(word(3) == lo && lo == 0xA858C83Fu, "mode 3 is the full word");
+    for (const u32 mode : {0u, 5u, 6u, 7u}) {
+        const u32 w = word(mode);
+        check(w >> 24 == 0xA8 && ((w >> 16) & 0xFF) == 0x58 && ((w >> 12) & 15) == 0xC && ((w >> 8) & 15) == 0x3 &&
+                  ((w >> 4) & 15) == 0xF && (w & 15) == 0, "modes 0, 5, 6, 7: full C-stick, short triggers, short A and B");
+    }
+    check(word(1) == 0xA5C83FF0u, "mode 1: short C-stick, full triggers, short A and B");
+    check(word(2) == 0xA5C3FF00u, "mode 2: short C-stick, short triggers, full A and B");
+    check(word(4) == 0xA858FF00u, "mode 4: full C-stick, full A and B, no triggers");
 }
