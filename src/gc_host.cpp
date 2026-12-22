@@ -2637,6 +2637,12 @@ u16 mmio_read16(Machine& m, u32 addr) {
         if (off == 0x3C) return 0;
         if (off < 0x30 && off % 12 == 4) { // INBUFH (its high half): reading it takes the poll data
             m.si_sr &= ~(0x20u << (8 * (3 - off / 12)));
+            // RDSTINT is the OR of the channels' RDST bits: it drops with the last one, without a COMCSR write.
+            // The SDK's polling handler relies on that; left set, the interrupt repeats and no thread runs again.
+            if (!(m.si_sr & 0x20202020u) && (m.si_comcsr & 0x10000000u)) {
+                m.si_comcsr &= ~0x10000000u;
+                si_update_irq(m);
+            }
             if (KENV("KAMI_TRACE_PAD") && (m.mmio[addr / 2] & 0x1F7F))
                 std::fprintf(stderr, "[padread] field=%llu ch=%u inbufh=%04x%04x pc=%08x\n", (unsigned long long)m.fields,
                              off / 12, m.mmio[addr / 2], m.mmio[addr / 2 + 1], m.cpu.pc);
