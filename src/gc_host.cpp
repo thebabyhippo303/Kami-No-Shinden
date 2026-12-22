@@ -935,6 +935,8 @@ struct Core {
     bool rel_relocatable = false;
     u32 rel_id = 0, rel_base = 0, rel_bss = 0;
     u32* rel_delta = nullptr;        // relocatable REL: linked_base - canonical rel_base
+    u32* rel_bss_delta = nullptr;    // the same for its BSS, which the game places on its own (null: its BSS follows its file)
+    u32 rel_span = 0x8000;           // how many bytes from rel_base on are its own
     bool has_gx = false; // false: the module never writes the gather pipe (no Direct GX sites, no state)
     u8* gp_buf = nullptr;
     u32* gp_n = nullptr;
@@ -5300,6 +5302,12 @@ int main(int argc, char** argv) {
             c.rel_delta = reinterpret_cast<u32*>(csym(c, "nimbus_rel_delta"));
             if (!c.rel_delta)
                 die("--rel-image relocatable module missing nimbus_rel_delta: " + c.prefix);
+            if (auto* place = reinterpret_cast<const u32*>(csym(c, "nimbus_rel_place"))) { // where it was lifted: file, size, BSS, size
+                if (place[0] != c.rel_base) die("--rel-image names another address than the module was lifted at: " + spec);
+                c.rel_span = place[1];
+                c.rel_bss = place[2];
+                if (place[3]) c.rel_bss_delta = reinterpret_cast<u32*>(csym(c, "nimbus_rel_bss_delta"));
+            }
             ++reloc_count;
             m.reloc_by_id[c.rel_id] = m.cores.size();
         } else {
@@ -5866,8 +5874,13 @@ int main(int argc, char** argv) {
         u32 exec_pc = m.cpu.pc;
         u32 rel_delta = 0;
         if (ci && m.cores[ci].rel_relocatable) {
-            rel_delta = linked_base - m.cores[ci].rel_base;
-            *m.cores[ci].rel_delta = rel_delta;
+            const Core& rc = m.cores[ci];
+            rel_delta = linked_base - rc.rel_base;
+            *rc.rel_delta = rel_delta;
+            if (rc.rel_bss_delta) { // OSLink notes which section is the BSS, and its address in the section table
+                const uint8_t* h = m.ram + (linked_base & 0x01FFFFFFu);
+                *rc.rel_bss_delta = rd32be(m.ram + (rd32be(h + 0x10) & 0x01FFFFFFu) + 8u * h[0x33]) - rc.rel_bss;
+            }
             exec_pc = m.cpu.pc - rel_delta;
         }
         if (!m.cores[ci].module->execute(&m.cpu, exec_pc)) {
@@ -5891,7 +5904,7 @@ int main(int argc, char** argv) {
             die(buf);
         }
         if (ci && m.cores[ci].rel_relocatable &&
-            m.cpu.pc >= m.cores[ci].rel_base && m.cpu.pc < m.cores[ci].rel_base + 0x8000u) {
+            m.cpu.pc - m.cores[ci].rel_base < m.cores[ci].rel_span) { // left at an address as it was lifted
             m.cpu.pc += rel_delta;
         }
         s64 consumed = g_slice_budget - m.cpu.downcount;
