@@ -75,6 +75,7 @@
 #include "ram_track.h"
 #include "retrace_wait.h"
 #include "gc_ax.h"
+#include "gc_dsp.h"
 #include "gc_disc.h"
 #include "gc_lan.h"
 #include "cadence.h"
@@ -102,6 +103,8 @@ extern "C" {   // a C header without its own guard
 #include "hashi/gc_cheats.h"
 }
 #include "hashi/gc_dev.h"
+
+extern int64_t g_slice_budget; // the budget the running slice was given
 
 namespace {
 
@@ -901,7 +904,7 @@ class EopSession {
 };
 
 // ------------------------------------------------------------- machine
-enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE, EV_AI_IT };
+enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE, EV_AI_IT, EV_DSP_RUN };
 struct Event {
     u64 at;
     EventKind kind;
@@ -1120,7 +1123,10 @@ struct Machine {
     std::deque<u32> dsp_mail;
     u32 dsp_last_mail = 0;
     u16 dspcr = 0;
-    int ucode = 0; // 0 none, 1 ROM, 2 INIT, 3 AX, 4 JAudio (Nintendo EAD's microcode)
+    int ucode = 0; // 0 none, 1 ROM, 2 INIT, 3 AX, 4 JAudio (Nintendo EAD's microcode), 5 any other: runs as it is, on dsp
+    tnrp::GcDsp dsp;
+    u64 dsp_at = 0;     // guest time up to which dsp has run
+    tnrp::GcDsp::Program rom_program; // what the CPU has told the ROM so far
     u32 rom_param = 0;
     u32 rom_ucode_addr = 0, rom_ucode_len = 0;
     int ax_state = 0;
@@ -1490,8 +1496,41 @@ void dsp_push(Machine& m, u32 mail, bool irq) {
     if (irq && m.dsp_mail.empty()) dsp_raise(m, 0x80);
     m.dsp_mail.push_back(mail);
 }
+// ---- a sound program the host doesn't know: it runs as it is (gc_dsp), in step with the guest's clock
+constexpr u64 kDspCycle = 6;                 // guest cycles for one of the DSP's: 486 MHz to 81
+constexpr u64 kDspSlice = 2048 * kDspCycle;  // it runs at least this often while it has something to do
+
+// The time inside a running slice. m.now stands still until the slice is over.
+u64 dsp_now(const Machine& m) {
+    const s64 used = g_slice_budget - m.cpu.downcount;
+    return m.now + (used > 0 ? kami::charge_cycles(u64(used), m.cycle_mul) : 0);
+}
+void dsp_set_ucode(Machine& m, int u);
+void dsp_raise(Machine& m, u16 bit);
+void dsp_catch_up(Machine& m, u64 now) {
+    const tnrp::GcDsp::Wires wires{m.ram, kRamSize, m.aram.data(), u32(m.aram.size())};
+    while (m.ucode == 5 && m.dsp_at + kDspCycle <= now) {
+        if (m.dsp.asleep() || (m.dspcr & 0x4)) { // it waits for the CPU, or the CPU has halted it
+            m.dsp_at = now;
+            return;
+        }
+        m.dsp_at += m.dsp.run(wires, (now - m.dsp_at) / kDspCycle) * kDspCycle;
+        if (!m.dsp.error().empty()) m.loud_stop(m.dsp.error().c_str(), u32(m.dsp.s.pc));
+        if (m.dsp.take_interrupt()) dsp_raise(m, 0x80);
+        if (m.dsp.left_for_rom()) dsp_set_ucode(m, 1);
+    }
+}
+// Something happened that it may have waited for.
+void dsp_wake(Machine& m, u64 now) {
+    m.dsp_at = std::max(m.dsp_at, now);
+    m.cancel(EV_DSP_RUN);
+    m.schedule(EV_DSP_RUN, now + kDspSlice);
+}
+
 void dsp_set_ucode(Machine& m, int u) {
     m.ucode = u;
+    m.cancel(EV_DSP_RUN);
+    if (u == 1) m.rom_program = {};
     m.dsp_mail.clear();
     m.rom_param = 0;
     m.ax_state = 0;
@@ -1726,8 +1765,12 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
             else
                 m.rom_param = mail;
         } else {
-            if (m.rom_param == 0x80F3A001u) m.rom_ucode_addr = mail;
-            if (m.rom_param == 0x80F3A002u) m.rom_ucode_len = mail & 0xFFFF;
+            if (m.rom_param == 0x80F3A001u) m.rom_ucode_addr = m.rom_program.code_from = mail;
+            if (m.rom_param == 0x80F3A002u) m.rom_ucode_len = m.rom_program.code_bytes = mail & 0xFFFF;
+            if (m.rom_param == 0x80F3C002u) m.rom_program.code_to = u16(mail);
+            if (m.rom_param == 0x80F3B001u) m.rom_program.data_from = mail;
+            if (m.rom_param == 0x80F3B002u) m.rom_program.data_bytes = mail & 0xFFFF;
+            if (m.rom_param == 0x80F3C001u) m.rom_program.data_to = u16(mail);
             if (m.rom_param == 0x80F3D001u) {
                 m.rom_param = 0;
                 // The uploaded microcode. JAudio by its fingerprint: only versions whose command protocol the host has been
@@ -1735,18 +1778,26 @@ void dsp_mail_from_cpu(Machine& m, u32 mail) {
                 // release brought another version of it: Harvest Moon: A Wonderful Life (0x19E0 bytes), Yu-Gi-Oh! The Falsebound
                 // Kingdom (0x1F20), Power Rangers: Dino Thunder (0x1EC0, Dec 2 2003), Battalion Wars (0x1F00, Apr 5 2004), Fire
                 // Emblem: Path of Radiance (0x1EA0). Their command lists go through the same frame, which stops loudly on any
-                // command it does not know. Any other program is a loud stop that names its fingerprint.
+                // command it does not know. Any other program runs as it is, on the interpreter.
                 u64 h = 0xcbf29ce484222325ull;
                 const u32 a = m.rom_ucode_addr & 0x01FFFFFFu, n = m.rom_ucode_len;
                 if (u64(a) + n <= kRamSize)
                     for (u32 i = 0; i < n; ++i) h = (h ^ m.ram[a + i]) * 0x100000001b3ull;
                 const bool jaudio_v1 = (n == 0x1CE0 && h == 0x598CD1528550A1E3ull);
                 const bool jaudio_v2 = (n == 0x1D20 && h == 0x9B55E8CB17247F1Cull);  // JAudio 2003 (checked in Four Swords Adventures: 0x81/0x82/0xF355, 0x180 voice stride, 1-word grouped halt)
-                const bool jaudio = jaudio_v1 || jaudio_v2;
-                const bool ax = u64(a) + n <= kRamSize && tnrp::is_ax_program(m.ram + a, n);
+                const bool as_it_is = KENV("KAMI_DSP_RUN") != nullptr; // diagnostics: also the programs the host knows
+                const bool jaudio = !as_it_is && (jaudio_v1 || jaudio_v2);
+                const bool ax = !as_it_is && u64(a) + n <= kRamSize && tnrp::is_ax_program(m.ram + a, n);
                 std::fprintf(stderr, "kami-gc: DSP microcode %08x+%x fnv %016llx: %s\n", a, n, (unsigned long long)h,
-                             jaudio ? "JAudio" : ax ? "AX" : "unrecognised");
-                if (!jaudio && !ax) m.loud_stop("unrecognised DSP microcode (its fnv above): no handler", n);
+                             jaudio ? "JAudio" : ax ? "AX" : "runs as it is");
+                if (!jaudio && !ax) {
+                    tnrp::GcDsp::Program p = m.rom_program;
+                    p.start = u16(mail);
+                    if (!m.dsp.start({m.ram, kRamSize, m.aram.data(), u32(m.aram.size())}, p)) m.loud_stop(m.dsp.error().c_str(), n);
+                    dsp_set_ucode(m, 5);
+                    dsp_wake(m, dsp_now(m));
+                    return;
+                }
                 dsp_set_ucode(m, jaudio ? 4 : 3);
                 if (jaudio) m.jaudio.grouped_halt = jaudio_v2;
                 return;
@@ -2625,6 +2676,24 @@ u16 mmio_read16(Machine& m, u32 addr) {
     case 0x4000: // MI
         return 0;
     case 0x5000: { // DSP / ARAM / AI DMA
+        if (m.ucode == 5 && off < 0x00C) { // a program that runs as it is: up to this moment, then the real mailboxes
+            const u64 now = dsp_now(m);
+            dsp_catch_up(m, now);
+            if (m.ucode == 5) {
+                switch (off) {
+                case 0x000: return u16(m.dsp.mail_to_chip() >> 16);
+                case 0x002: return u16(m.dsp.mail_to_chip());
+                case 0x004: return u16(m.dsp.mail_to_cpu() >> 16);
+                case 0x006: {
+                    const u32 mail = m.dsp.mail_to_cpu();
+                    if (mail >> 31) { m.dsp.cpu_took_mail(); dsp_wake(m, now); }
+                    return u16(mail);
+                }
+                case 0x00A: return u16((m.dspcr & ~0x2u) | (m.dsp.ringing() ? 0x2u : 0));
+                default: break;
+                }
+            }
+        }
         switch (off) {
         case 0x000: return u16(m.cpu_mailbox >> 16);
         case 0x002: return u16(m.cpu_mailbox);
@@ -2794,10 +2863,16 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
         }
         break;
     case 0x5000: // DSP / ARAM / AI DMA
+        if (m.ucode == 5 && off < 0x00C) dsp_catch_up(m, dsp_now(m));
         switch (off) {
         case 0x000: m.cpu_mailbox = (m.cpu_mailbox & 0xFFFF) | (u32(v) << 16); break;
         case 0x002:
             m.cpu_mailbox = (m.cpu_mailbox & 0xFFFF0000u) | v;
+            if (m.ucode == 5) {
+                m.dsp.mail_from_cpu(m.cpu_mailbox);
+                dsp_wake(m, dsp_now(m));
+                break;
+            }
             dsp_mail_from_cpu(m, m.cpu_mailbox);
             m.cpu_mailbox &= 0x7FFFFFFFu; // the DSP has read it: DSPCheckMailToDSP sees the box empty
             break;
@@ -2815,6 +2890,9 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
                 // ROM is running (its hello mail is already queued);
                 // drivers poll DSPCR bit 0 for exactly that transition.
                 m.dspcr &= ~0x1u;
+            } else if (m.ucode == 5) {
+                if (t & 0x2) m.dsp.ring();
+                if ((t & 0x2) || (old & ~t & 0x4)) dsp_wake(m, dsp_now(m));
             }
             dsp_update_irq(m);
             break;
@@ -3858,6 +3936,10 @@ void fire_events(Machine& m) {
             m.dspcr &= ~0x200u;
             dsp_raise(m, 0x20);
             break;
+        case EV_DSP_RUN:
+            dsp_catch_up(m, m.now);
+            if (m.ucode == 5 && !m.dsp.asleep()) m.schedule(EV_DSP_RUN, m.now + kDspSlice);
+            break;
         case EV_DEC:
             break;
         }
@@ -4010,6 +4092,8 @@ void state_fields(Machine& m, StateIO& io) {
     io.pod(m.cpu_mailbox); io.deq(m.dsp_mail); io.pod(m.dsp_last_mail); io.pod(m.dspcr); io.pod(m.ucode);
     io.pod(m.rom_param); io.pod(m.rom_ucode_addr); io.pod(m.rom_ucode_len); io.pod(m.ax_state); io.pod(m.ax_words);
     io.pod(m.ax);
+    if (m.ucode == 5) { io.pod(m.dsp.s); io.pod(m.dsp_at); }
+    if (m.ucode == 1 && !io.saving) m.rom_program = {};
     Machine::JAudio& j = m.jaudio;
     io.pod(j.need); io.pod(j.halt_cmd); io.vec(j.cmd);
     io.pod(j.voices); io.pod(j.voice_buf); io.pod(j.render_tables); io.pod(j.adpcm_filters); io.pod(j.fx_buf);
@@ -6162,6 +6246,9 @@ int main(int argc, char** argv) {
     if (m.efb_peeks || m.efb_pokes || m.efb_peeks_served)
         std::fprintf(stderr, "kami-gc: EFB peeks %llu from the renderer's depth, %llu answered 0; pokes %llu (ignored)\n",
                      (unsigned long long)m.efb_peeks_served, (unsigned long long)m.efb_peeks, (unsigned long long)m.efb_pokes);
+    if (m.ucode == 5)
+        std::fprintf(stderr, "kami-gc: the game's own sound program ran %.1f million instructions a second\n",
+                     double(m.dsp.s.steps) / 1e6 / std::max(1e-9, double(m.now) / double(kCpuHz)));
     if (m.ucode == 4)
         std::fprintf(stderr, "kami-gc: JAudio: %llu commands, %llu sub-frames mixed, voices ended %llu / stopped %llu\n",
                      (unsigned long long)m.jaudio.commands, (unsigned long long)m.jaudio.sub_frames_done,

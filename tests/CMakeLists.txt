@@ -55,6 +55,10 @@ add_executable(test_ax_voice ax_voice.cpp ../src/gc_ax.cpp)
 target_include_directories(test_ax_voice PRIVATE ../src)
 add_test(NAME ax_voice COMMAND test_ax_voice)
 
+add_executable(test_dsp_program dsp_program.cpp)
+target_include_directories(test_dsp_program PRIVATE ../src)
+add_test(NAME dsp_program COMMAND test_dsp_program)
+
 add_executable(test_session_rec session_rec.cpp)
 target_include_directories(test_session_rec PRIVATE ../src)
 add_test(NAME session_rec COMMAND test_session_rec)
