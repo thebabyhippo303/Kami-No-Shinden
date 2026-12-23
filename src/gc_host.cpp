@@ -73,6 +73,7 @@
 #include "gp_record.h"
 #include "idle_loop.h"
 #include "matched_c.h"
+#include "vmem_pages.h"
 #include "ram_track.h"
 #include "retrace_wait.h"
 #include "gc_ax.h"
@@ -3990,6 +3991,7 @@ void live_input(const SagasLivePad* pad) {
 
 // ---------------------------------------------------------- save states
 // A state is taken between two dispatches of the core, where the whole machine is the CPU registers, guest RAM, ARAM,
+// the used part of the virtual memory window,
 // the devices below, the active core's Direct GX gather state and the GX register file the renderer was last handed
 // (GxShadow). The renderer's own caches are not part of it: a load resets its stream and hands it every register
 // again. The memory card is not part of it either: a load never takes a player's saves back.
@@ -4004,6 +4006,9 @@ constexpr u32 kPreloadStateVersion = 2;
 constexpr u32 kReportStateVersion = 3;
 // Version 4 is version 3 from a core with matched C, saved while none of its C functions waited in the middle of a call.
 constexpr u32 kMatchedCStateVersion = 4;
+// Version 5 is version 3 with the used pages of the virtual memory window (vmem_pages.h), saved as carefully as version 4. A game that uses the
+// window always writes it; before, its states came back without the objects that lay there.
+constexpr u32 kVmemStateVersion = 5;
 constexpr u32 kMaxStateTokens = 4096;
 std::atomic<bool> g_state_save{false}, g_state_load{false};
 std::string g_state_load_path; // empty: the newest state (set before g_state_load)
@@ -4219,6 +4224,20 @@ void ensure_dir(const std::string& path); // fwd
 void use_core_gx(Machine& m, size_t next); // fwd
 
 // Between dispatches: the renderer has executed every request published so far (gx_flush raised them).
+void vmem_fields(Machine& m, StateIO& io) {
+    std::vector<u32> pages;
+    if (io.saving) pages = kami::used_pages(m.vmem, kVmemSize);
+    io.vec(pages);
+    if (io.saving) {
+        for (u32 p : pages) io.raw(m.vmem + size_t(p) * kami::kVmemPage, kami::kVmemPage);
+        return;
+    }
+    const size_t bytes = pages.size() * size_t(kami::kVmemPage);
+    if (!io.ok || !m.vmem || !kami::pages_valid(pages, kVmemSize) || bytes > io.buf.size() - io.pos) { io.ok = false; return; }
+    kami::put_pages(m.vmem, kVmemSize, pages, io.buf.data() + io.pos);
+    io.pos += bytes;
+}
+
 struct StateReports {
     u8 draw_done = 0, preload = 0;
     std::vector<EopSession::Token> tokens;
@@ -4298,7 +4317,8 @@ bool save_state(Machine& m) {
     char magic[8];
     std::memcpy(magic, kStateMagic, 8);
     io.raw(magic, 8);
-    u32 version = has_matched_c(m) ? kMatchedCStateVersion
+    u32 version = m.vmem && kami::any_page_used(m.vmem, kVmemSize) ? kVmemStateVersion
+                  : has_matched_c(m) ? kMatchedCStateVersion
                   : on_their_way   ? kReportStateVersion
                   : reports.preload ? kPreloadStateVersion
                                     : kStateVersion;
@@ -4310,6 +4330,7 @@ bool save_state(Machine& m) {
     io.pod(fp);
     if (version >= kReportStateVersion) reports.fields(io);
     state_fields(m, io);
+    if (version == kVmemStateVersion) vmem_fields(m, io);
     if (reports.preload) io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
     const std::string dir = state_dir(m);
     ensure_dir(dir);
@@ -4363,22 +4384,24 @@ bool load_state(Machine& m, std::string path) {
     io.raw(game, 8);
     io.pod(fp);
     StateReports reports;
-    if (version == kReportStateVersion || version == kMatchedCStateVersion) reports.fields(io);
+    if (version >= kReportStateVersion && version <= kVmemStateVersion) reports.fields(io);
     else reports.preload = version == kPreloadStateVersion;
     // Before version 4 nothing waited for matched C. Such a state may return into a function that isn't there any more.
     const auto mid_call = [&] {
         constexpr size_t regs = offsetof(NimbusCPU, external_read);
-        if (version == kMatchedCStateVersion || !has_matched_c(m) || buf.size() - io.pos < regs + kRamSize) return false;
+        if (version >= kMatchedCStateVersion || !has_matched_c(m) || buf.size() - io.pos < regs + kRamSize) return false;
         NimbusCPU cpu{};
         std::memcpy(&cpu, buf.data() + io.pos, regs);
         return kami::guest_holds(cpu, buf.data() + io.pos + regs, kRamSize, kami::is_token);
     };
     const char* why = !io.ok || std::memcmp(magic, kStateMagic, 8) ? "not a state of this port"
-                      : version < kStateVersion || version > kMatchedCStateVersion ? "made by another state version"
+                      : version < kStateVersion || version > kVmemStateVersion ? "made by another state version"
                       : reports.preload && !m.eop.can_restore_preloads() ? "renderer lacks texture preload restore"
                       : reports.preload && buf.size() < io.pos + kami::GxPreload::size ? "short texture state"
                       : std::memcmp(game, m.module->game, 6)         ? "made for another game"
                       : fp != state_core_fingerprint(m)              ? "made with another lift of the game (states belong to one core)"
+                      : version < kVmemStateVersion && m.vmem && kami::any_page_used(m.vmem, kVmemSize)
+                                                                     ? "made before states kept the game's virtual memory"
                       : mid_call()                                   ? "made in the middle of one of the core's C functions"
                                                                      : nullptr;
     if (why) {
@@ -4388,6 +4411,7 @@ bool load_state(Machine& m, std::string path) {
     m.eop.sync();
     m.eop.wait_executed();
     state_fields(m, io);
+    if (version == kVmemStateVersion) vmem_fields(m, io);
     if (reports.preload) {
         m.eop.preload.bytes.resize(kami::GxPreload::size);
         io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);

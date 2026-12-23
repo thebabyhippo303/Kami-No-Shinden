@@ -97,3 +97,7 @@ add_test(NAME picture_hold COMMAND test_picture_hold)
 add_executable(test_matched_c matched_c.cpp)
 target_include_directories(test_matched_c PRIVATE ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME matched_c COMMAND test_matched_c)
+
+add_executable(test_vmem_pages vmem_pages.cpp)
+target_include_directories(test_vmem_pages PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME vmem_pages COMMAND test_vmem_pages)
