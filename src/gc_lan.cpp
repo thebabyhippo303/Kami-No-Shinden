@@ -41,7 +41,7 @@ namespace {
 
 constexpr uint8_t kVersion = 1;
 enum : uint8_t {
-    BEACON = 1, HELLO, REFUSE, WELCOME, BLOB, BLOB_ACK, START, START_ACK, INPUT, PING, PONG, BYE
+    BEACON = 1, HELLO, REFUSE, WELCOME, BLOB, BLOB_ACK, START, START_ACK, INPUT, PING, PONG, BYE, QUERY
 };
 constexpr size_t kHeader = 10;   // "KMGL", version, type, session (u32)
 constexpr size_t kChunk = 1024;  // card bytes per BLOB
@@ -102,12 +102,15 @@ uint32_t session_of(const std::vector<uint8_t>& p) {
     return uint32_t(p[6]) | uint32_t(p[7]) << 8 | uint32_t(p[8]) << 16 | uint32_t(p[9]) << 24;
 }
 
-int udp_socket(uint16_t port, bool broadcast) {
+// A port of this program's own: shared with another one, each would get some of the other's packets.
+int udp_socket(uint16_t port) {
     const int s = int(socket(AF_INET, SOCK_DGRAM, 0));
     if (s < 0) return -1;
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof one);
-    if (broadcast) setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&one), sizeof one);
+#ifdef _WIN32
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof one);
+#endif
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&one), sizeof one);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -116,7 +119,56 @@ int udp_socket(uint16_t port, bool broadcast) {
         close_socket(s);
         return -1;
     }
+#ifdef _WIN32
+    // A device without a game on this port says so, and Windows reports that as an error of the next read. It is no error here.
+    BOOL report = FALSE;
+    DWORD got = 0;
+    WSAIoctl(SOCKET(s), _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &report, sizeof report, nullptr, 0, &got, nullptr, nullptr);
+#endif
     return s;
+}
+
+struct LanNet { uint32_t ip, mask; };       // this device on one of its networks, in network order
+
+std::vector<LanNet> lan_nets(int sock) {
+    std::vector<LanNet> out;
+#ifdef _WIN32
+    INTERFACE_INFO ifs[32];
+    DWORD bytes = 0;
+    if (sock >= 0 && WSAIoctl(SOCKET(sock), SIO_GET_INTERFACE_LIST, nullptr, 0, ifs, sizeof(ifs), &bytes, nullptr, nullptr) == 0) {
+        for (size_t i = 0; i < bytes / sizeof(INTERFACE_INFO); ++i) {
+            const ULONG fl = ifs[i].iiFlags;
+            if (!(fl & IFF_UP) || (fl & IFF_LOOPBACK) || !(fl & IFF_BROADCAST)) continue;
+            if (ifs[i].iiAddress.Address.sa_family != AF_INET) continue;
+            out.push_back({ifs[i].iiAddress.AddressIn.sin_addr.s_addr, ifs[i].iiNetmask.AddressIn.sin_addr.s_addr});
+        }
+    }
+#else
+    (void)sock;
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == 0 && list) {
+        for (ifaddrs* p = list; p; p = p->ifa_next) {
+            if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !p->ifa_netmask) continue;
+            if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK) || !(p->ifa_flags & IFF_BROADCAST)) continue;
+            out.push_back({reinterpret_cast<const sockaddr_in*>(p->ifa_addr)->sin_addr.s_addr,
+                           reinterpret_cast<const sockaddr_in*>(p->ifa_netmask)->sin_addr.s_addr});
+        }
+        freeifaddrs(list);
+    }
+#endif
+    return out;
+}
+
+// Every other address of the home networks this device is on (up to 1,022 on each; a larger network is no home network).
+std::vector<uint32_t> lan_neighbours(int sock) {
+    std::vector<uint32_t> out;
+    for (const LanNet& n : lan_nets(sock)) {
+        const uint32_t ip = ntohl(n.ip), mask = ntohl(n.mask), count = ~mask;
+        if (count < 2 || count > 1023) continue;
+        for (uint32_t i = 1; i < count; ++i)
+            if (((ip & mask) | i) != ip) out.push_back(htonl((ip & mask) | i));
+    }
+    return out;
 }
 
 // Collect directed IPv4 broadcast addresses of active local interfaces (e.g. 192.168.1.255) alongside
@@ -127,34 +179,7 @@ std::vector<uint32_t> lan_broadcast_addrs(int sock) {
         if (addr_net == 0) return;
         if (std::find(out.begin(), out.end(), addr_net) == out.end()) out.push_back(addr_net);
     };
-#ifdef _WIN32
-    INTERFACE_INFO ifs[32];
-    DWORD bytes = 0;
-    if (sock >= 0 && WSAIoctl(SOCKET(sock), SIO_GET_INTERFACE_LIST, nullptr, 0, ifs, sizeof(ifs), &bytes, nullptr, nullptr) == 0) {
-        const size_t n = bytes / sizeof(INTERFACE_INFO);
-        for (size_t i = 0; i < n; ++i) {
-            const ULONG fl = ifs[i].iiFlags;
-            if (!(fl & IFF_UP) || (fl & IFF_LOOPBACK) || !(fl & IFF_BROADCAST)) continue;
-            if (ifs[i].iiAddress.Address.sa_family != AF_INET) continue;
-            const uint32_t ip = ifs[i].iiAddress.AddressIn.sin_addr.s_addr;
-            const uint32_t mask = ifs[i].iiNetmask.AddressIn.sin_addr.s_addr;
-            if (mask != 0) add(ip | ~mask);
-        }
-    }
-#else
-    (void)sock;
-    ifaddrs* list = nullptr;
-    if (getifaddrs(&list) == 0 && list) {
-        for (ifaddrs* p = list; p; p = p->ifa_next) {
-            if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
-            if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK) || !(p->ifa_flags & IFF_BROADCAST)) continue;
-            if (p->ifa_broadaddr && p->ifa_broadaddr->sa_family == AF_INET) {
-                add(reinterpret_cast<const sockaddr_in*>(p->ifa_broadaddr)->sin_addr.s_addr);
-            }
-        }
-        freeifaddrs(list);
-    }
-#endif
+    for (const LanNet& n : lan_nets(sock)) if (n.mask != 0) add(n.ip | ~n.mask);
     add(htonl(INADDR_BROADCAST));
     add(htonl(INADDR_LOOPBACK));
     return out;
@@ -234,32 +259,34 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
     std::vector<uint8_t> pkt;
 
     if (cfg_.host) {
-        sock_ = udp_socket(cfg_.port, false);
+        // A firewall that lets nothing in unasked (Windows' own, for a new program) still lets answers in: also those of a device that answers
+        // an announcement to everyone, when they come back on the two ports it was sent with. So the game's own socket makes the
+        // announcements, and the other device talks from the port they arrive on.
+        sock_ = udp_socket(cfg_.port);
         if (sock_ < 0) { error = "LAN: port " + std::to_string(cfg_.port) + " is in use on this device"; return false; }
-        const int beacon = udp_socket(0, true);
-        const std::vector<uint32_t> bcast_addrs = lan_broadcast_addrs(beacon);
+        const std::vector<uint32_t> bcast_addrs = lan_broadcast_addrs(sock_);
         sockaddr_in dst{};
         dst.sin_family = AF_INET;
         dst.sin_port = htons(uint16_t(cfg_.port + 1));
         std::fprintf(stderr, "kami-gc: LAN: hosting %s, waiting for a player to join\n", id_.game_id);
         state_ = "waiting for a player";
         double last_beacon = 0;
+        Writer beacon(BEACON, 0);
+        beacon.bytes(id_.game_id, 8);
+        beacon.u16(cfg_.port);
+        beacon.text(cfg_.name, 32);
         // 1. Wait for a joiner whose identity matches.
         for (;;) {
             if (now_s() - last_beacon >= 1.0) {
-                Writer w(BEACON, 0);
-                w.bytes(id_.game_id, 8);
-                w.u16(cfg_.port);
-                w.text(cfg_.name, 32);
-                if (beacon >= 0) {
-                    for (uint32_t a : bcast_addrs) {
-                        dst.sin_addr.s_addr = a;
-                        sendto(beacon, reinterpret_cast<const char*>(w.b.data()), int(w.b.size()), 0, reinterpret_cast<sockaddr*>(&dst), sizeof dst);
-                    }
+                for (uint32_t a : bcast_addrs) {
+                    dst.sin_addr.s_addr = a;
+                    sendto(sock_, reinterpret_cast<const char*>(beacon.b.data()), int(beacon.b.size()), 0, reinterpret_cast<sockaddr*>(&dst), sizeof dst);
                 }
                 last_beacon = now_s();
             }
-            if (!recv_one(100, pkt, true) || type_of(pkt) != HELLO) continue;
+            if (!recv_one(100, pkt, true)) continue;
+            if (type_of(pkt) == QUERY) { send(beacon.b); continue; }       // a device whose firewall keeps announcements out asks around itself
+            if (type_of(pkt) != HELLO) continue;
             Reader r(pkt);
             LanIdentity theirs;
             std::memcpy(theirs.game_id, &pkt[kHeader], std::min<size_t>(8, pkt.size() - kHeader));
@@ -275,7 +302,6 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
                 if (id_.core != theirs.core && id_.disc == theirs.disc &&
                     !std::memcmp(id_.game_id, theirs.game_id, sizeof id_.game_id)) {
                     // Give the host launcher the same actionable error as the joiner.
-                    if (beacon >= 0) close_socket(beacon);
                     error = std::string("LAN: ") + why;
                     return false;
                 }
@@ -285,7 +311,6 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
             peer_name_ = name;
             break;
         }
-        if (beacon >= 0) close_socket(beacon);
         std::fprintf(stderr, "kami-gc: LAN: %s joined; sending the memory card (%zu KiB)\n", peer_name_.c_str(), card.size() / 1024);
         // 2. WELCOME, the card, START.
         auto welcome = [&] {
@@ -338,25 +363,41 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
             }
         }
     } else {
-        sock_ = udp_socket(0, false);
+        // From the port announcements arrive on: see the host's side. Any other one when something else has it.
+        sock_ = udp_socket(uint16_t(cfg_.port + 1));
+        const bool hears = sock_ >= 0;
+        if (!hears) sock_ = udp_socket(0);
         if (sock_ < 0) { error = "LAN: no UDP socket"; return false; }
         sockaddr_in host{};
         host.sin_family = AF_INET;
         if (cfg_.join_addr.empty()) {
-            // Find a host of this game: its announcements arrive on port + 1.
-            const int listen = udp_socket(uint16_t(cfg_.port + 1), false);
-            if (listen < 0) { error = "LAN: cannot listen for hosts on port " + std::to_string(cfg_.port + 1); return false; }
+            // Find a host of this game: its announcements arrive on port + 1, and this side asks too, because its firewall may keep
+            // announcements out. An answer to a question comes in. Where the network passes no broadcasts on, each device is asked by itself.
+            const std::vector<uint32_t> neighbours = lan_neighbours(sock_), everyone = lan_broadcast_addrs(sock_);
+            Writer query(QUERY, 0);
+            query.bytes(id_.game_id, 8);
+            const double began = now_s();
+            double last_query = 0, last_round = began - 2;
             std::fprintf(stderr, "kami-gc: LAN: looking for a host of %s\n", id_.game_id);
             state_ = "looking for a host";
             std::string other;
-            const double until = now_s() + 20;
+            const double until = began + 20;
             bool found = false;
             while (!found && now_s() < until) {
-                if (poll_one(listen, 200) <= 0) continue;
+                const auto ask = [&](const std::vector<uint32_t>& list) {
+                    host.sin_port = htons(cfg_.port);
+                    for (uint32_t a : list) {
+                        host.sin_addr.s_addr = a;
+                        sendto(sock_, reinterpret_cast<const char*>(query.b.data()), int(query.b.size()), 0, reinterpret_cast<sockaddr*>(&host), sizeof host);
+                    }
+                };
+                if (now_s() - last_query >= 1.0) { ask(everyone); last_query = now_s(); }
+                if (now_s() - last_round >= 3.0) { ask(neighbours); last_round = now_s(); }
+                if (poll_one(sock_, 200) <= 0) continue;
                 std::vector<uint8_t> b(512);
                 sockaddr_in from{};
                 socklen_t len = sizeof from;
-                const auto n = recvfrom(listen, reinterpret_cast<char*>(b.data()), int(b.size()), 0, reinterpret_cast<sockaddr*>(&from), &len);
+                const auto n = recvfrom(sock_, reinterpret_cast<char*>(b.data()), int(b.size()), 0, reinterpret_cast<sockaddr*>(&from), &len);
                 if (n < ssize_t(kHeader + 8 + 2 + 32) || std::memcmp(b.data(), "KMGL", 4) != 0 || b[5] != BEACON) continue;
                 b.resize(size_t(n));
                 char gid[9] = {};
@@ -371,9 +412,9 @@ bool Lan::start(const LanConfig& cfg, const LanIdentity& id, std::vector<uint8_t
                 peer_name_ = name;
                 found = true;
             }
-            close_socket(listen);
             if (!found) {
-                error = other.empty() ? "LAN: no host of this game found on the local network"
+                error = other.empty() ? hears ? "LAN: no host of this game found on the local network"
+                                              : "LAN: no host found, and another program uses port " + std::to_string(cfg_.port + 1) + " here"
                                       : "LAN: the only host found plays another game: " + other;
                 return false;
             }
