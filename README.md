@@ -185,6 +185,16 @@ reached a mark (`GXSetDrawSync`) or finished drawing. The report comes a moment
 after the command. A state made in between keeps it (format version 3), and it is
 raised when it is due. All other states are still written as version 1 or 2.
 
+**Matched C in save states.** A core can run matched C in the place of lifted
+functions. A save waits until none of them is in the middle of a call (format
+version 4).
+
+**Virtual memory in save states.** Games built with the SDK's VM library keep
+objects in a 32 MiB window at `0x7E000000`. A state of such a game holds the
+pages in use (format version 5). An older state of it is refused with the
+reason: the objects are missing in it, and the game would freeze. Make a new
+state from an in-game save.
+
 Run `build/kami-gc --help` for the full CLI flag reference (`--core`, `--rel-image`, `--idle`, `--disc`, `--eop`, `--eop-dir`, `--save-dir`, `--lan-host`, `--lan-join`, etc.).
 
 ---
