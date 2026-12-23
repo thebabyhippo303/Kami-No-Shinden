@@ -87,6 +87,7 @@
 #include "replay_proof.h"
 #include "session_rec.h"
 #include "picture_hold.h"
+#include "place.h"
 #include "card_flush.h"
 #include "profile_flush.h"
 #ifdef _WIN32
@@ -4593,8 +4594,9 @@ void hugeram(u8* ram, size_t len) {
 // ------------------------------------------------------------ threads
 // Thread placement on CPUs with efficiency cores (KAMI_PLACE=off disables it):
 // the CPU thread (this process's main thread) gets the highest-clocked core to
-// itself (its SMT sibling stays free), and the renderer's worker threads
-// (sagas-*) run on the efficiency cores, so the guest CPU keeps its top clock.
+// itself (its SMT sibling stays free), the GX thread (sagas-gx) runs on the
+// other performance cores, and the renderer's other worker threads (sagas-*)
+// run on the efficiency cores, so the guest CPU keeps its top clock.
 // Placement is read from sysfs; a CPU with one class of core is left alone.
 // Each game holds its physical core with a lock file in /dev/shm for its whole
 // life (the kernel lets go when the process ends), so a second game started
@@ -4602,7 +4604,7 @@ void hugeram(u8* ram, size_t len) {
 // at half speed each (laptop, cpus 1-4 all 4.8 GHz, every game chose cpu 1).
 struct Placement {
     bool active = false;
-    cpu_set_t main_set, worker_set;
+    cpu_set_t main_set, gx_set, worker_set;
     std::vector<pid_t> placed;
 };
 u32 cpu_max_khz(int cpu) {
@@ -4683,6 +4685,7 @@ Placement plan_placement() {
         close(fd);
     }
     CPU_ZERO(&p.main_set);
+    CPU_ZERO(&p.gx_set);
     CPU_ZERO(&p.worker_set);
     if (best >= 0) {
         CPU_SET(best, &p.main_set);
@@ -4691,10 +4694,15 @@ Placement plan_placement() {
         std::fprintf(stderr, "kami-gc: every performance core is held by another game: the CPU thread is not pinned\n");
     }
     for (int c : eff) CPU_SET(c, &p.worker_set);
+    std::vector<int> own = best >= 0 ? cpu_siblings(best) : std::vector<int>{};
+    if (best >= 0) own.push_back(best);
+    const std::vector<int> gx = kami::place::gx_cpus(order, own);
+    for (int c : gx) CPU_SET(c, &p.gx_set);
+    if (gx.empty()) p.gx_set = p.worker_set;
     p.active = true;
     if (best >= 0)
-        std::fprintf(stderr, "kami-gc: CPU thread on cpu %d (%u MHz, sibling kept free), %zu renderer cores\n", best,
-                     khz[best] / 1000, eff.size());
+        std::fprintf(stderr, "kami-gc: CPU thread on cpu %d (%u MHz, sibling kept free), GX thread on %zu %s CPUs, %zu renderer cores\n",
+                     best, khz[best] / 1000, gx.empty() ? eff.size() : gx.size(), gx.empty() ? "efficiency" : "performance", eff.size());
     return p;
 }
 // Place the main thread once and each renderer worker as it appears.
@@ -4710,6 +4718,7 @@ void apply_placement(Placement& p) {
         std::snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
         if (FILE* f = std::fopen(path, "r")) { if (!std::fgets(comm, sizeof comm, f)) comm[0] = 0; std::fclose(f); }
         if (tid == self) sched_setaffinity(tid, sizeof p.main_set, &p.main_set);
+        else if (!std::strcmp(comm, "sagas-gx\n")) sched_setaffinity(tid, sizeof p.gx_set, &p.gx_set);
         else if (!std::strncmp(comm, "sagas-", 6)) sched_setaffinity(tid, sizeof p.worker_set, &p.worker_set);
         else continue;
         p.placed.push_back(tid);
@@ -4718,12 +4727,109 @@ void apply_placement(Placement& p) {
 }
 
 #else
-// Windows and Android: no huge-page remapping of the core's code and no core placement.
+// Windows and Android: no huge-page remapping of the core's code.
 void hugetext(uintptr_t) {}
 void hugeram(u8*, size_t) {}
+#if defined(__ANDROID__)
+// Thread placement on devices with big and small cores (place.h; KAMI_PLACE=off disables it, KAMI_PLACE=fixed keeps the CPU thread on
+// the fastest core). Threads appear late, and the system can reset the masks when the app changes its CPU set, so the plan is applied
+// again every 5 seconds.
+struct Placement {
+    kami::place::Plan plan;
+    kami::place::Follow follow;
+    bool fixed = false;
+    pid_t cpu_tid = 0, gx_tid = 0;
+    std::string cpu_name;
+    long cpu_ticks = -1, gx_ticks = -1;
+    std::chrono::steady_clock::time_point last{};
+};
+std::string thread_name(pid_t tid) {
+    char path[64], name[32] = {0};
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/comm", int(tid));
+    if (FILE* f = std::fopen(path, "r")) { if (!std::fgets(name, sizeof name, f)) name[0] = 0; std::fclose(f); }
+    name[std::strcspn(name, "\n")] = 0;
+    return name;
+}
+// CPU ticks a thread has used, or -1.
+long thread_ticks(pid_t tid) {
+    char path[64], buf[512];
+    std::snprintf(path, sizeof path, "/proc/self/task/%d/stat", int(tid));
+    FILE* f = tid ? std::fopen(path, "r") : nullptr;
+    if (!f) return -1;
+    buf[std::fread(buf, 1, sizeof buf - 1, f)] = 0;
+    std::fclose(f);
+    const char* s = std::strrchr(buf, ')'); // after the name: state and 10 fields, then utime and stime
+    unsigned long ut = 0, st = 0;
+    if (!s || std::sscanf(s + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) != 2) return -1;
+    return long(ut + st);
+}
+Placement plan_placement() {
+    Placement p;
+    const char* mode = KENV("KAMI_PLACE");
+    if (mode && !std::strcmp(mode, "off")) return p;
+    p.fixed = mode && !std::strcmp(mode, "fixed");
+    std::vector<long> speed;
+    for (int c = 0; c < kami::place::kMaxCpus; ++c) {
+        long v = 0;
+        bool ok = false;
+        for (const char* file : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
+            char path[96];
+            std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/%s", c, file);
+            if (FILE* f = ok ? nullptr : std::fopen(path, "r")) { ok = std::fscanf(f, "%ld", &v) == 1; std::fclose(f); }
+        }
+        if (!ok) break;
+        speed.push_back(v);
+    }
+    p.plan = kami::place::plan(speed);
+    p.cpu_tid = gettid();
+    p.cpu_name = thread_name(p.cpu_tid);
+    if (p.plan.active)
+        std::fprintf(stderr, "kami-gc: placement: CPU thread on cpus %#x, renderer %#x, helpers %#x, the rest %#x\n", p.plan.cpu,
+                     p.plan.workers, p.plan.helpers, p.plan.others);
+    return p;
+}
+void apply_placement(Placement& p) {
+    if (!p.plan.active) return;
+    const auto now = std::chrono::steady_clock::now();
+    const bool first = p.last == std::chrono::steady_clock::time_point{};
+    const double secs = std::chrono::duration<double>(now - p.last).count();
+    if (!first && secs < 5.0) return;
+    p.last = now;
+    const long cpu = thread_ticks(p.cpu_tid), gx = thread_ticks(p.gx_tid);
+    if (!first && !p.fixed && cpu >= 0 && gx >= 0 && p.cpu_ticks >= 0 && p.gx_ticks >= 0) {
+        const double span = secs * double(sysconf(_SC_CLK_TCK)) / 100.0;
+        const long cpu_pct = long(double(cpu - p.cpu_ticks) / span), gx_pct = long(double(gx - p.gx_ticks) / span);
+        if (p.follow.step(cpu_pct, gx_pct))
+            std::fprintf(stderr, "kami-gc: placement: fastest core to the %s thread (cpu %ld%%, gx %ld%%)\n",
+                         p.follow.swapped ? "GX" : "CPU", cpu_pct, gx_pct);
+    }
+    p.cpu_ticks = cpu;
+    p.gx_ticks = gx;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    while (dirent* e = readdir(d)) {
+        const pid_t tid = pid_t(std::atoi(e->d_name));
+        if (tid <= 0) continue;
+        const std::string name = thread_name(tid);
+        if (name.empty()) continue;
+        if (name == "sagas-gx") p.gx_tid = tid;
+        uint32_t want = kami::place::mask_for(p.plan, name.c_str(), p.cpu_name.c_str());
+        if (tid == p.cpu_tid) want = p.follow.swapped ? p.plan.workers : p.plan.cpu;
+        else if (tid == p.gx_tid && p.follow.swapped) want = p.plan.cpu;
+        cpu_set_t have, set;
+        CPU_ZERO(&set);
+        for (int c = 0; c < kami::place::kMaxCpus; ++c)
+            if (want >> c & 1u) CPU_SET(c, &set);
+        if (sched_getaffinity(tid, sizeof have, &have) == 0 && CPU_EQUAL(&have, &set)) continue;
+        sched_setaffinity(tid, sizeof set, &set);
+    }
+    closedir(d);
+}
+#else
 struct Placement { bool active = false; };
 Placement plan_placement() { return {}; }
 void apply_placement(Placement&) {}
+#endif
 #endif
 
 // ------------------------------------------------------------ cores

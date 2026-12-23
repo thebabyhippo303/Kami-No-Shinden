@@ -16,6 +16,10 @@ add_executable(test_idle_loop idle_loop.cpp)
 target_include_directories(test_idle_loop PRIVATE ../src)
 add_test(NAME idle_loop COMMAND test_idle_loop)
 
+add_executable(test_place place.cpp)
+target_include_directories(test_place PRIVATE ../src)
+add_test(NAME place COMMAND test_place)
+
 add_executable(test_bink_track bink_track.cpp)
 target_include_directories(test_bink_track PRIVATE ../src)
 add_test(NAME bink_track COMMAND test_bink_track)

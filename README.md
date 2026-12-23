@@ -110,6 +110,15 @@ python3 -IB scripts/kami.py --work "$WORK" --stage "$APP/Kami-No-Shinden"
 - **Tracing & dumps:** `KAMI_DUMP_RAM`, `KAMI_WATCH_PC`, `KAMI_TRACE_{PAD,MC,ARAM,AI,IRQ,PIMASK,VI,FIN,IPL,FONT,VEC,SLICE,PERF}`, `KAMI_THREADS`, `KAMI_AUDIO_DUMP`, `KAMI_FRAME_LOG`
 - **Performance & sync toggles:** `KAMI_DET_SYNC`, `KAMI_EFB_PEEK`, `KAMI_PLACE`, `KAMI_HUGETEXT`, `KAMI_HUGERAM`
 
+**Thread placement.** On Linux PCs with performance and efficiency cores, the
+CPU thread has one performance core to itself, the GX thread runs on the other
+performance cores and the renderer's other threads on the efficiency cores. On
+Android devices with big and small cores, the CPU thread has the fastest core,
+the renderer's threads share the other big cores and everything else stays on
+the small ones; when the GX thread becomes the limit, it swaps places with the
+CPU thread (`KAMI_PLACE=fixed`: never). `KAMI_PLACE=off` leaves every thread to
+the system.
+
 ### Matching a core across platforms
 
 Each port builder calls `scripts/kami_core_id.py` on a separate copy of each
