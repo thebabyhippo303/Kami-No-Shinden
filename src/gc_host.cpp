@@ -4170,6 +4170,32 @@ struct StateReports {
     }
 };
 
+// The renderer shows the player what became of a request: saved, loaded, none, refused, failed or off. It reads one line in its own
+// folder, and a line counts as new when it differs from the last one.
+bool state_status(const char* kind, bool done) {
+    const std::string at = "user/states/.state-status", part = at + ".part";
+    ensure_dir("user/states");
+    if (FILE* f = std::fopen(part.c_str(), "wb")) {
+        std::fprintf(f, "%lld %s\n", (long long)std::chrono::steady_clock::now().time_since_epoch().count(), kind);
+        std::fclose(f);
+        std::remove(at.c_str()); // Windows doesn't rename over a file
+        std::rename(part.c_str(), at.c_str());
+    }
+    return done;
+}
+
+// Some cores put matched C in the place of lifted functions. It keeps its own variables on the PC's stack: a state can't hold them, and a
+// loaded one would go on without them.
+bool has_matched_c(const Machine& m) {
+    static const bool known = [&] {
+        const auto at = reinterpret_cast<int (*)(u32)>(dlsym(m.core_lib, "sagas_bridge_replacement"));
+        for (u32 pc = 0x80000000u; at && pc < 0x80400000u; pc += 4)
+            if (at(pc) >= 0) return true;
+        return false;
+    }();
+    return known;
+}
+
 bool save_state(Machine& m) {
     card_flush(m);
     m.eop.sync();
@@ -4212,11 +4238,11 @@ bool save_state(Machine& m) {
     if (!f || std::fwrite(buf.data(), 1, buf.size(), f) != buf.size() || std::fclose(f) != 0 ||
         std::rename(tmp.c_str(), path.c_str()) != 0) {
         std::fprintf(stderr, "kami-gc: save state FAILED: cannot write %s\n", path.c_str());
-        return false;
+        return state_status("failed", false);
     }
     std::fprintf(stderr, "kami-gc: state saved at field %llu: %s (%zu bytes)\n", (unsigned long long)m.fields, path.c_str(),
                  buf.size());
-    return true;
+    return state_status("saved", true);
 }
 
 // A state from another game, lift or version is refused with a reason and the game goes on; a state that fails
@@ -4225,11 +4251,11 @@ bool load_state(Machine& m, std::string path) {
     if (path.empty()) path = newest_state(m);
     if (path.empty()) {
         std::fprintf(stderr, "kami-gc: load state: no state in %s yet (F5 saves one)\n", state_dir(m).c_str());
-        return false;
+        return state_status("none", false);
     }
     if (!m.eop.can_load_states()) {
         std::fprintf(stderr, "kami-gc: load state refused: this Eye of Providence has no stream reset\n");
-        return false;
+        return state_status("refused", false);
     }
     std::vector<u8> buf;
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
@@ -4261,7 +4287,7 @@ bool load_state(Machine& m, std::string path) {
                                                                      : nullptr;
     if (why) {
         std::fprintf(stderr, "kami-gc: load state refused (%s): %s\n", why, path.c_str());
-        return false;
+        return state_status("refused", false);
     }
     m.eop.sync();
     m.eop.wait_executed();
@@ -4295,7 +4321,7 @@ bool load_state(Machine& m, std::string path) {
     m.picture_hold.state_loaded(m.eop.display_copies, m.fields);
     g_pace_reset = true;
     std::fprintf(stderr, "kami-gc: state loaded, field %llu: %s\n", (unsigned long long)m.fields, path.c_str());
-    return true;
+    return state_status("loaded", true);
 }
 
 // Window keys (renderer thread: only the request is recorded). F5 saves, F7 loads the newest state.
@@ -5872,6 +5898,14 @@ int main(int argc, char** argv) {
                 g_state_load.store(false, std::memory_order_relaxed);
                 g_state_load_path.clear();
                 std::fprintf(stderr, "kami-gc: LAN: save states are off while playing on the LAN\n");
+                state_status("off", false);
+            }
+            if ((g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed)) && has_matched_c(m)) {
+                state_status(g_state_save.load(std::memory_order_relaxed) ? "failed" : "none", false);
+                g_state_save.store(false, std::memory_order_relaxed);
+                g_state_load.store(false, std::memory_order_relaxed);
+                g_state_load_path.clear();
+                std::fprintf(stderr, "kami-gc: this game's core has no save states. The game's own saves work\n");
             }
             if (m.rec_active() && g_state_load.load(std::memory_order_relaxed)) {
                 g_state_load.store(false, std::memory_order_relaxed);
