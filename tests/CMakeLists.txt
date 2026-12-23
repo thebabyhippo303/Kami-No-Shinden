@@ -93,3 +93,7 @@ add_test(NAME console_clock COMMAND test_console_clock)
 add_executable(test_picture_hold picture_hold.cpp)
 target_include_directories(test_picture_hold PRIVATE ../src)
 add_test(NAME picture_hold COMMAND test_picture_hold)
+
+add_executable(test_matched_c matched_c.cpp)
+target_include_directories(test_matched_c PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_test(NAME matched_c COMMAND test_matched_c)

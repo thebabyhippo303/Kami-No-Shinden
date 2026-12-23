@@ -72,6 +72,7 @@
 #include "bink_track.h"
 #include "gp_record.h"
 #include "idle_loop.h"
+#include "matched_c.h"
 #include "ram_track.h"
 #include "retrace_wait.h"
 #include "gc_ax.h"
@@ -186,7 +187,7 @@ struct Options {
     int trace_dsp = 0;
     u64 status_every = 0; // print pc/PI state every N fields (0 = off)
     int trace_exi = 0;
-    std::string state_dir;  // save states (F5 / F7, the F1 menu); default <save-dir>/../states
+    std::string state_dir;  // save states (F5 / F7, the F1 menu); default NIMBUS_STATE_DIR, else <save-dir>/../states
     std::string load_state; // start from this state (after the renderer is up)
     std::string record_session; // deterministic play-session output (.krec)
     std::string replay_session; // deterministic play-session input (.krec)
@@ -287,7 +288,7 @@ Options parse_options(int argc, char** argv) {
                 "  --trace-dsp N     log the first N DSP mailboxes\n"
                 "  --status-every N  print pc/interrupt state every N fields\n"
                 "  --trace-exi N     log the first N EXI transfers\n"
-                "  --state-dir DIR   save states (F5 saves, F7 loads the newest; default <save-dir>/../states)\n"
+                "  --state-dir DIR   save states (F5 saves, F7 loads the newest; default <save-dir>/../states). The F1 menu lists them\n"
                 "  --load-state FILE start from a save state\n"
                 "  --record-session FILE  record deterministic play session (.krec) for PGO/BOLT training\n"
                 "  --replay-session FILE  replay the inputs of a recorded play session (.krec)\n"
@@ -380,7 +381,7 @@ inline bool bp_is_action(u32 r) {
 
 void set_host_env(const char* key, const std::string& val) {
 #ifdef _WIN32
-    _putenv_s(key, val.c_str());
+    _wputenv_s(kami_wide(key).c_str(), kami_wide(val).c_str());
 #else
     setenv(key, val.c_str(), 1);
 #endif
@@ -960,6 +961,7 @@ struct Machine {
     tnrp::Disc disc;
     void* core_lib = nullptr;
     const NimbusModule* module = nullptr;
+    kami::MatchedC matched;       // what a save has to wait for in a core with matched C
     std::vector<Core> cores;      // [0] = main executable
     std::unordered_map<u32, size_t> reloc_by_id; // relocatable REL module id -> index in cores[]
     size_t active_core = 0;       // the core whose gather state is current
@@ -3758,13 +3760,27 @@ void ensure_dir(const std::string& path); // fwd
 void cheats_field(Machine& m) {
     SagasControlsHead* ctl = m.eop.controls();
     if (!ctl || !m.eop.has_extended_controls()) return;
+    static const std::string base = "user/cheats/" + m.disc.game_id();
     if (m.lan_on || m.rec_active()) { // they would make the two games, or the recording and its replay, differ
         static bool said = false;
         if (ctl->cheats_enabled && !std::exchange(said, true))
             std::fprintf(stderr, "kami-gc: cheats are off during LAN play and session recording/replay\n");
+        static unsigned told = ~0u;
+        if (const unsigned gen = ctl->cheats_gen; gen != told) { // the menu shows this line under each cheat
+            told = gen;
+            std::ifstream list(base + ".ini");
+            std::ofstream status(base + ".status");
+            bool names = false;
+            for (std::string line; std::getline(list, line);) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                if (!line.empty() && line[0] == '[') names = line == "[ActionReplay]";
+                else if (names && line.size() > 1 && line[0] == '$')
+                    status << line.substr(line.find_first_not_of(" \t", 1)) << "\tnot applied: cheats are off "
+                           << (m.lan_on ? "while playing with others" : "while a session is recorded or replayed") << '\n';
+            }
+        }
         return;
     }
-    static const std::string base = "user/cheats/" + m.disc.game_id();
     static unsigned loaded = ~0u;
     static bool was_on = false, status_due = false;
     if (const unsigned gen = ctl->cheats_gen; gen != loaded) {
@@ -3986,6 +4002,8 @@ constexpr u32 kPreloadStateVersion = 2;
 // command, and a draw-done waits behind it. The renderer has done both by then and does not report them again, so a game
 // that was waiting for one waited forever after a load. Saves with nothing on its way keep writing version 1 or 2.
 constexpr u32 kReportStateVersion = 3;
+// Version 4 is version 3 from a core with matched C, saved while none of its C functions waited in the middle of a call.
+constexpr u32 kMatchedCStateVersion = 4;
 constexpr u32 kMaxStateTokens = 4096;
 std::atomic<bool> g_state_save{false}, g_state_load{false};
 std::string g_state_load_path; // empty: the newest state (set before g_state_load)
@@ -4128,20 +4146,62 @@ void state_fields(Machine& m, StateIO& io) {
     io.pod(m.eop.shadow);
 }
 
-std::string state_dir(const Machine& m) {
-    if (!m.opt.state_dir.empty()) return m.opt.state_dir;
-    return m.opt.save_dir + "/../states";
+// The state folder. The renderer's menu lists it and reads the answers from it, so it gets the same one, before it starts.
+const std::string& state_dir(const Machine& m) { return m.opt.state_dir; }
+void share_state_dir(Options& opt) {
+    if (opt.state_dir.empty()) {
+#ifdef _WIN32
+        if (const wchar_t* e = _wgetenv(L"NIMBUS_STATE_DIR"); e && *e) opt.state_dir = kami_utf8(e);
+#else
+        if (const char* e = std::getenv("NIMBUS_STATE_DIR"); e && *e) opt.state_dir = e;
+#endif
+    }
+    if (opt.state_dir.empty()) opt.state_dir = opt.save_dir + "/../states";
+    opt.state_dir = kami_absolute(opt.state_dir);
+    set_host_env("NIMBUS_STATE_DIR", opt.state_dir);
 }
 
-// The newest *.fnstate in the state folder ("" when there is none).
+// Several games can share a folder. A state's name begins with the ID of its game, unless the player renamed it.
+bool names_another_game(const std::string& name, const char* game) {
+    if (name.size() < 23 || name[6] != '-' || name[15] != '-') return false;
+    for (size_t i = 0; i < 22; ++i) {
+        const char c = name[i];
+        if (i == 6 || i == 15) continue;
+        if (!(c >= '0' && c <= '9') && !(i < 6 && c >= 'A' && c <= 'Z')) return false;
+    }
+    return name.compare(0, 6, game, strnlen(game, 6)) != 0;
+}
+
+// This game's newest *.fnstate in the state folder ("" when there is none).
 std::string newest_state(const Machine& m) {
     const std::string dir = state_dir(m);
     std::string best;
+#ifdef _WIN32
+    ULARGE_INTEGER best_t{};
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(kami_wide(dir + "\\*.fnstate").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::string name = kami_utf8(fd.cFileName);
+            if (name.size() < 9 || name.compare(name.size() - 8, 8, ".fnstate") || names_another_game(name, m.module->game)) continue;
+            ULARGE_INTEGER t{};
+            t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            const std::string p = dir + "/" + name;
+            if (best.empty() || t.QuadPart > best_t.QuadPart || (t.QuadPart == best_t.QuadPart && p > best)) {
+                best = p;
+                best_t = t;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+#else
     time_t best_t = 0;
     if (DIR* d = opendir(dir.c_str())) {
         while (const dirent* e = readdir(d)) {
             const std::string name = e->d_name;
-            if (name.size() < 9 || name.compare(name.size() - 8, 8, ".fnstate")) continue;
+            if (name.size() < 9 || name.compare(name.size() - 8, 8, ".fnstate") || names_another_game(name, m.module->game)) continue;
             struct stat st{};
             const std::string p = dir + "/" + name;
             if (stat(p.c_str(), &st) == 0 && (best.empty() || st.st_mtime > best_t || (st.st_mtime == best_t && p > best))) {
@@ -4151,6 +4211,7 @@ std::string newest_state(const Machine& m) {
         }
         closedir(d);
     }
+#endif
     return best;
 }
 
@@ -4170,22 +4231,20 @@ struct StateReports {
     }
 };
 
-// The renderer shows the player what became of a request: saved, loaded, none, refused, failed or off. It reads one line in its own
-// folder, and a line counts as new when it differs from the last one.
-bool state_status(const char* kind, bool done) {
-    const std::string at = "user/states/.state-status", part = at + ".part";
-    ensure_dir("user/states");
-    if (FILE* f = std::fopen(part.c_str(), "wb")) {
+// The renderer shows the player what became of a request: saved, loaded, none, refused, failed, off (LAN play), recording or
+// unsupported. It reads one line in the state folder, and a line counts as new when it differs from the last one.
+bool state_status(const Machine& m, const char* kind, bool done) {
+    const std::string at = state_dir(m) + "/.state-status", part = at + ".part";
+    ensure_dir(state_dir(m));
+    if (FILE* f = kami_fopen(part.c_str(), "wb")) {
         std::fprintf(f, "%lld %s\n", (long long)std::chrono::steady_clock::now().time_since_epoch().count(), kind);
         std::fclose(f);
-        std::remove(at.c_str()); // Windows doesn't rename over a file
-        std::rename(part.c_str(), at.c_str());
+        kami_rename(part.c_str(), at.c_str());
     }
     return done;
 }
 
-// Some cores put matched C in the place of lifted functions. It keeps its own variables on the PC's stack: a state can't hold them, and a
-// loaded one would go on without them.
+// Some cores put matched C in the place of lifted functions (matched_c.h).
 bool has_matched_c(const Machine& m) {
     static const bool known = [&] {
         const auto at = reinterpret_cast<int (*)(u32)>(dlsym(m.core_lib, "sagas_bridge_replacement"));
@@ -4194,6 +4253,29 @@ bool has_matched_c(const Machine& m) {
         return false;
     }();
     return known;
+}
+
+// May the requested save happen now? With matched C it waits until none of those functions is in the middle of a call. When it can't
+// happen at all, the player is told and the request is over.
+bool save_may_start(Machine& m) {
+    if (!has_matched_c(m)) return true;
+    const char* never = !m.matched.can_wait() ? "unsupported"
+                        : m.rec_active()      ? "recording" // the wait changes the game's timing, a replay wouldn't have it
+                                              : nullptr;
+    if (!never) {
+        switch (m.matched.wait(m.cpu, m.ram, kRamSize, m.now, kCpuHz)) {
+        case kami::MatchedC::Save::Later: return false;
+        case kami::MatchedC::Save::Now: return true;
+        case kami::MatchedC::Save::GiveUp: never = "failed"; break;
+        }
+        std::fprintf(stderr, "kami-gc: save state FAILED: a C function of the core stays in the middle of a call\n");
+    } else {
+        std::fprintf(stderr, "kami-gc: no save state: %s\n",
+                     m.matched.can_wait() ? "a session is recorded or replayed" : "this core can't stop its C functions for it");
+    }
+    m.matched.end_wait();
+    g_state_save.store(false, std::memory_order_relaxed);
+    return state_status(m, never, false);
 }
 
 bool save_state(Machine& m) {
@@ -4216,14 +4298,17 @@ bool save_state(Machine& m) {
     char magic[8];
     std::memcpy(magic, kStateMagic, 8);
     io.raw(magic, 8);
-    u32 version = on_their_way ? kReportStateVersion : reports.preload ? kPreloadStateVersion : kStateVersion;
+    u32 version = has_matched_c(m) ? kMatchedCStateVersion
+                  : on_their_way   ? kReportStateVersion
+                  : reports.preload ? kPreloadStateVersion
+                                    : kStateVersion;
     io.pod(version);
     char game[8]{};
     std::memcpy(game, m.module->game, 8);
     io.raw(game, 8);
     u64 fp = state_core_fingerprint(m);
     io.pod(fp);
-    if (on_their_way) reports.fields(io);
+    if (version >= kReportStateVersion) reports.fields(io);
     state_fields(m, io);
     if (reports.preload) io.raw(m.eop.preload.bytes.data(), kami::GxPreload::size);
     const std::string dir = state_dir(m);
@@ -4234,15 +4319,17 @@ bool save_state(Machine& m) {
     const std::string path = dir + "/" + std::string(m.module->game, strnlen(m.module->game, 6)) + "-" + stamp + "-f" +
                              std::to_string(m.fields) + ".fnstate";
     const std::string tmp = path + ".part";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
+    FILE* f = kami_fopen(tmp.c_str(), "wb");
     if (!f || std::fwrite(buf.data(), 1, buf.size(), f) != buf.size() || std::fclose(f) != 0 ||
-        std::rename(tmp.c_str(), path.c_str()) != 0) {
+        kami_rename(tmp.c_str(), path.c_str()) != 0) {
         std::fprintf(stderr, "kami-gc: save state FAILED: cannot write %s\n", path.c_str());
-        return state_status("failed", false);
+        return state_status(m, "failed", false);
     }
     std::fprintf(stderr, "kami-gc: state saved at field %llu: %s (%zu bytes)\n", (unsigned long long)m.fields, path.c_str(),
                  buf.size());
-    return state_status("saved", true);
+    if (m.matched.waiting())
+        std::fprintf(stderr, "kami-gc: the save waited %.1f ms for the core's C functions\n", 1e3 * double(m.matched.waited(m.now)) / double(kCpuHz));
+    return state_status(m, "saved", true);
 }
 
 // A state from another game, lift or version is refused with a reason and the game goes on; a state that fails
@@ -4251,14 +4338,14 @@ bool load_state(Machine& m, std::string path) {
     if (path.empty()) path = newest_state(m);
     if (path.empty()) {
         std::fprintf(stderr, "kami-gc: load state: no state in %s yet (F5 saves one)\n", state_dir(m).c_str());
-        return state_status("none", false);
+        return state_status(m, "none", false);
     }
     if (!m.eop.can_load_states()) {
         std::fprintf(stderr, "kami-gc: load state refused: this Eye of Providence has no stream reset\n");
-        return state_status("refused", false);
+        return state_status(m, "refused", false);
     }
     std::vector<u8> buf;
-    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+    if (FILE* f = kami_fopen(path.c_str(), "rb")) {
         std::fseek(f, 0, SEEK_END);
         const long size = std::ftell(f);
         std::fseek(f, 0, SEEK_SET);
@@ -4276,18 +4363,27 @@ bool load_state(Machine& m, std::string path) {
     io.raw(game, 8);
     io.pod(fp);
     StateReports reports;
-    if (version == kReportStateVersion) reports.fields(io);
+    if (version == kReportStateVersion || version == kMatchedCStateVersion) reports.fields(io);
     else reports.preload = version == kPreloadStateVersion;
+    // Before version 4 nothing waited for matched C. Such a state may return into a function that isn't there any more.
+    const auto mid_call = [&] {
+        constexpr size_t regs = offsetof(NimbusCPU, external_read);
+        if (version == kMatchedCStateVersion || !has_matched_c(m) || buf.size() - io.pos < regs + kRamSize) return false;
+        NimbusCPU cpu{};
+        std::memcpy(&cpu, buf.data() + io.pos, regs);
+        return kami::guest_holds(cpu, buf.data() + io.pos + regs, kRamSize, kami::is_token);
+    };
     const char* why = !io.ok || std::memcmp(magic, kStateMagic, 8) ? "not a state of this port"
-                      : version < kStateVersion || version > kReportStateVersion ? "made by another state version"
+                      : version < kStateVersion || version > kMatchedCStateVersion ? "made by another state version"
                       : reports.preload && !m.eop.can_restore_preloads() ? "renderer lacks texture preload restore"
                       : reports.preload && buf.size() < io.pos + kami::GxPreload::size ? "short texture state"
                       : std::memcmp(game, m.module->game, 6)         ? "made for another game"
                       : fp != state_core_fingerprint(m)              ? "made with another lift of the game (states belong to one core)"
+                      : mid_call()                                   ? "made in the middle of one of the core's C functions"
                                                                      : nullptr;
     if (why) {
         std::fprintf(stderr, "kami-gc: load state refused (%s): %s\n", why, path.c_str());
-        return state_status("refused", false);
+        return state_status(m, "refused", false);
     }
     m.eop.sync();
     m.eop.wait_executed();
@@ -4300,6 +4396,7 @@ bool load_state(Machine& m, std::string path) {
     }
     if (!io.ok || io.pos != buf.size()) m.loud_stop("save state truncated or malformed while loading", u32(io.pos));
     m.module->restore(&m.cpu);
+    m.matched.state_loaded();
     use_core_gx(m, m.active_core);
     // The renderer's draw-done and token reports only count on. Everything published so far has been raised, except the
     // reports that were on their way when the state was made: those come at the time they were due.
@@ -4321,7 +4418,7 @@ bool load_state(Machine& m, std::string path) {
     m.picture_hold.state_loaded(m.eop.display_copies, m.fields);
     g_pace_reset = true;
     std::fprintf(stderr, "kami-gc: state loaded, field %llu: %s\n", (unsigned long long)m.fields, path.c_str());
-    return state_status("loaded", true);
+    return state_status(m, "loaded", true);
 }
 
 // Window keys (renderer thread: only the request is recorded). F5 saves, F7 loads the newest state.
@@ -4337,7 +4434,7 @@ void ensure_dir(const std::string& path) {
     std::string cur;
     for (char c : path) {
         cur += c;
-        if (c == '/' && cur.size() > 1) kami_mkdir(cur.substr(0, cur.size() - 1).c_str());
+        if ((c == '/' || c == '\\') && cur.size() > 1) kami_mkdir(cur.substr(0, cur.size() - 1).c_str());
     }
     kami_mkdir(path.c_str());
 }
@@ -5407,6 +5504,7 @@ int main(int argc, char** argv) {
     fm::pre_reserve_windows(argc, argv);
 #endif
     Options opt = parse_options(argc, argv);
+    share_state_dir(opt);
     Machine m;
     make_ipl_font_block(m.ipl_font);
     m.opt = opt;
@@ -5424,6 +5522,10 @@ int main(int argc, char** argv) {
     m.cores.push_back(load_core(opt.core));
     m.core_lib = m.cores[0].lib;
     m.module = m.cores[0].module;
+    m.matched.waits = reinterpret_cast<uint32_t (*)(uint32_t)>(dlsym(m.core_lib, "staticrecomp_is_continuation"));
+    m.matched.on = static_cast<uint8_t*>(dlsym(m.core_lib, "hy_enabled"));
+    m.matched.makes_calls = static_cast<const uint8_t*>(dlsym(m.core_lib, "sagas_hybrid_has_calls"));
+    m.matched.count = static_cast<const unsigned*>(dlsym(m.core_lib, "hy_repl_count"));
     for (const std::string& spec : opt.rel_cores) { // ID:BASE:BSS:PATH
         size_t p1 = spec.find(':'), p2 = spec.find(':', p1 + 1), p3 = spec.find(':', p2 + 1);
         if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos)
@@ -5898,29 +6000,28 @@ int main(int argc, char** argv) {
                 g_state_load.store(false, std::memory_order_relaxed);
                 g_state_load_path.clear();
                 std::fprintf(stderr, "kami-gc: LAN: save states are off while playing on the LAN\n");
-                state_status("off", false);
-            }
-            if ((g_state_save.load(std::memory_order_relaxed) || g_state_load.load(std::memory_order_relaxed)) && has_matched_c(m)) {
-                state_status(g_state_save.load(std::memory_order_relaxed) ? "failed" : "none", false);
-                g_state_save.store(false, std::memory_order_relaxed);
-                g_state_load.store(false, std::memory_order_relaxed);
-                g_state_load_path.clear();
-                std::fprintf(stderr, "kami-gc: this game's core has no save states. The game's own saves work\n");
+                state_status(m, "off", false);
             }
             if (m.rec_active() && g_state_load.load(std::memory_order_relaxed)) {
                 g_state_load.store(false, std::memory_order_relaxed);
                 g_state_load_path.clear();
                 std::fprintf(stderr, "kami-gc: state load is off during deterministic session recording/replay\n");
+                state_status(m, "recording", false);
             }
-            if (g_state_save.load(std::memory_order_relaxed) && g_state_save.exchange(false)) save_state(m);
-            if (g_state_load.load(std::memory_order_relaxed) && g_state_load.exchange(false)) {
+            if (g_state_save.load(std::memory_order_relaxed) && save_may_start(m)) {
+                g_state_save.store(false, std::memory_order_relaxed);
+                save_state(m);
+                m.matched.end_wait();
+            }
+            const bool save_waits = m.matched.waiting(); // the guest has to run on for it, also behind an open menu
+            if (!save_waits && g_state_load.load(std::memory_order_relaxed) && g_state_load.exchange(false)) {
                 load_state(m, g_state_load_path);
                 g_state_load_path.clear();
                 last_pc = 0;
                 same_pc_slices = 0;
                 idle_latched = false;
             }
-            if (!m.lan_on && !m.rep_on && ctl && ctl->paused) {
+            if (!m.lan_on && !m.rep_on && ctl && ctl->paused && !save_waits) {
                 if (!paused_hold) {
                     card_flush(m);
                     flush_core_pgo_profiles(m, true);

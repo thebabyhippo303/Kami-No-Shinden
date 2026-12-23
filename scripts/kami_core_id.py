@@ -5,6 +5,14 @@ import json
 from pathlib import Path
 
 
+# A runtime file that computes exactly what an earlier version computed counts as that one: cores of both versions play together.
+SAME_AS = {
+    # nimbus_cpu.h and nimbus_cpu.c of December 22, 2026: a rarely used helper keeps all registers of its caller on PCs too. Android's always did.
+    "ee69b5789ad0f06c3ef26358e8c29df6a697943ebba44de17d41c256332e34b0": "89153985e5d9c25a6859b4ca0da4199cb4e68e2fa1dc578556bf693b9504a8ad",
+    "18e502cb9979e48eb0591b8ee97a15d4ae87cbdc671ce72d161febf3085ba681": "6d313eb11b6fd3d1f253279f09224efa209ff97865f3ea8715f517c5e0506470",
+}
+
+
 def _source_bytes(path):
     data = path.read_bytes().replace(b"\r\n", b"\n")
     # PE and ELF use different section placement for identical fallback bodies.
@@ -40,7 +48,8 @@ def stamp(source, staged, *, optimization, psfast, fastmem):
                      if f.is_file() and f.suffix.lower() in {".c", ".h", ".inc", ".inl", ".s", ".def"})
     for relative, path in sources:
         digest.update(b"\0" + relative.encode("utf-8") + b"\0")
-        digest.update(hashlib.sha256(_source_bytes(path)).digest())
+        content = hashlib.sha256(_source_bytes(path)).hexdigest()
+        digest.update(bytes.fromhex(SAME_AS.get(content, content)))
     value = digest.hexdigest()
     with module.open("ab") as out:
         out.write(b'\n__attribute__((used, visibility("default")))\n')

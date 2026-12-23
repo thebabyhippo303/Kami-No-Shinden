@@ -58,7 +58,16 @@ inline std::string kami_host_name() {
     return GetComputerNameA(buf, &n) ? std::string(buf, n) : std::string();
 }
 inline int kami_mkdir(const char* path) { return CreateDirectoryW(kami_wide(path).c_str(), nullptr) ? 0 : -1; }
+inline FILE* kami_fopen(const char* path, const char* mode) { return _wfopen(kami_wide(path).c_str(), kami_wide(mode).c_str()); }
+inline int kami_rename(const char* from, const char* to) { return MoveFileExW(kami_wide(from).c_str(), kami_wide(to).c_str(), MOVEFILE_REPLACE_EXISTING) ? 0 : -1; }
+inline int kami_remove(const char* path) { return _wremove(kami_wide(path).c_str()); }
+inline std::string kami_absolute(const std::string& path) {
+    wchar_t buf[1024];
+    const DWORD n = GetFullPathNameW(kami_wide(path).c_str(), 1024, buf, nullptr);
+    return n && n < 1024 ? kami_utf8(std::wstring(buf, n)) : path;
+}
 #else
+#include <cstdio>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -70,6 +79,13 @@ inline std::string kami_host_name() {
     return buf;
 }
 inline int kami_mkdir(const char* path) { return mkdir(path, 0777); }
+inline FILE* kami_fopen(const char* path, const char* mode) { return std::fopen(path, mode); }
+inline int kami_rename(const char* from, const char* to) { return std::rename(from, to); }
+inline int kami_remove(const char* path) { return std::remove(path); }
+inline std::string kami_absolute(const std::string& path) {
+    char buf[4096];
+    return path.empty() || path[0] == '/' || !getcwd(buf, sizeof buf) ? path : std::string(buf) + "/" + path;
+}
 #endif
 
 #endif // KAMI_OS_H
