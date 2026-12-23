@@ -28,6 +28,7 @@ struct RecPad {
 constexpr uint32_t kRecBase = 1u;       // always set
 constexpr uint32_t kRecIdleSkip = 2u;   // the host found and skipped the SDK idle loop
 constexpr uint32_t kRecClock = 4u;      // the console's clock at power-on follows the flags. Without it, it was 2000-01-01
+constexpr uint32_t kRecResetUp = 8u;    // the reset button read as not pressed. Without it, the game saw it held down
 
 class RollingRamHash {
   public:
@@ -187,7 +188,7 @@ class SessionReplayer {
             close();
             return false;
         }
-        if (flags & ~(kRecBase | kRecIdleSkip | kRecClock)) {
+        if (flags & ~(kRecBase | kRecIdleSkip | kRecClock | kRecResetUp)) {
             error = "session recording was made by a newer Kami-No-Shinden: " + path;
             close();
             return false;

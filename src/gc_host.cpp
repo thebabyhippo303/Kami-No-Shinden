@@ -1003,7 +1003,8 @@ struct Machine {
     std::string stop_reason;
 
     // Interrupt controller (PI at 0xCC003000).
-    u32 pi_cause = 0;
+    static constexpr u32 PI_RESET_UP = 0x10000; // the reset button's state, not an interrupt: set while it is not pressed
+    u32 pi_cause = PI_RESET_UP;
     u32 pi_mask = 0;
     static constexpr u32 PI_DI = 0x0004, PI_SI = 0x0008, PI_EXI = 0x0010, PI_AI = 0x0020;
     static constexpr u32 PI_DSP = 0x0040, PI_VI = 0x0100, PI_GP_TOKEN = 0x0200, PI_GP_FINISH = 0x0400, PI_CP = 0x0800;
@@ -2839,7 +2840,7 @@ void mmio_write16(Machine& m, u32 addr, u16 v) {
     case 0x3000: // PI
         if (KENV("KAMI_TRACE_IRQ"))
             std::fprintf(stderr, "[piwr] t=%.4f off=%02x v=%04x pc=%08x cause_before=%05x\n", double(m.now) / double(kCpuHz), off, v, m.cpu.pc, m.pi_cause);
-        if (off == 0x00) m.pi_cause &= ~(u32(v) << 16); // write-1-to-acknowledge, high half
+        if (off == 0x00) m.pi_cause &= ~(u32(v) << 16) | Machine::PI_RESET_UP; // write-1-to-acknowledge, high half
         if (off == 0x02) m.pi_cause &= ~u32(v);
         if (off == 0x04) m.pi_mask = (m.pi_mask & 0xFFFF) | (u32(v) << 16);
         if (off == 0x06) {
@@ -5870,7 +5871,7 @@ int main(int argc, char** argv) {
                 die("LAN: missing core build ID. Rebuild the game core on both devices with the same recipe.");
         }
         id.core = core_id.value;
-        static constexpr const char kLanHostProto[] = "kami-gc-lan-v2";
+        static constexpr const char kLanHostProto[] = "kami-gc-lan-v3"; // v3: the reset button reads as not pressed
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {
             std::string o = idle ? idle.text() : std::string(); // both sides must skip the same loop
@@ -5939,6 +5940,10 @@ int main(int argc, char** argv) {
             m.idle_pc = 0; // recorded without the skip: its timing is part of the recording
             std::fprintf(stderr, "kami-gc: this session was recorded without idle skipping, so it replays without it\n");
         }
+        if (!(m.session_rep.flags() & kami::kRecResetUp)) {
+            m.pi_cause &= ~Machine::PI_RESET_UP; // the game saw the button held down when this was recorded
+            std::fprintf(stderr, "kami-gc: this session was recorded with the reset button read as pressed, so it replays that way\n");
+        }
         std::fprintf(stderr, "kami-gc: replaying session %s (%zu KiB recorded memory card)\n",
                      opt.replay_session.c_str(), m.card.size() / 1024);
     } else {
@@ -5949,7 +5954,7 @@ int main(int argc, char** argv) {
         if (!opt.record_session.empty()) {
             std::string rec_err;
             if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err,
-                                    kami::kRecBase | (m.idle_pc ? kami::kRecIdleSkip : 0u), clock)) die(rec_err);
+                                    kami::kRecBase | kami::kRecResetUp | (m.idle_pc ? kami::kRecIdleSkip : 0u), clock)) die(rec_err);
             m.rec_on = true;
             std::fprintf(stderr, "kami-gc: recording deterministic session -> %s\n", opt.record_session.c_str());
         }

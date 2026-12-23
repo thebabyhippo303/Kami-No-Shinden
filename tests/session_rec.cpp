@@ -80,14 +80,14 @@ int main() {
     for (const uint64_t clock : {uint64_t(851256126), uint64_t(0)}) {
         kami::SessionRecorder rec;
         kami::RecPad pads[4]{};
-        assert(rec.open(path, "GBTE70", card, err, kami::kRecBase | kami::kRecIdleSkip, clock));
+        assert(rec.open(path, "GBTE70", card, err, kami::kRecBase | kami::kRecIdleSkip | kami::kRecResetUp, clock));
         assert(rec.record_field(1, ram.data(), ram.size(), 0x01, pads, err));
         rec.close();
         kami::SessionReplayer rep;
         std::vector<uint8_t> got_card;
         assert(rep.open(path, "GBTE70", got_card, err));
         assert(rep.clock() == clock && got_card == card);
-        assert(rep.flags() == (kami::kRecBase | kami::kRecIdleSkip | (clock ? kami::kRecClock : 0u)));
+        assert(rep.flags() == (kami::kRecBase | kami::kRecIdleSkip | kami::kRecResetUp | (clock ? kami::kRecClock : 0u)));
         uint8_t mask = 0;
         assert(rep.next_field(1, mask, pads, err) == kami::SessionReplayer::StepResult::kOk);
     }
