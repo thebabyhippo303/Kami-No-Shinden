@@ -907,7 +907,7 @@ class EopSession {
 };
 
 // ------------------------------------------------------------- machine
-enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE, EV_AI_IT, EV_DSP_RUN };
+enum EventKind { EV_VI, EV_DEC, EV_DI_DONE, EV_MC_DONE, EV_DSP_MAIL, EV_AI_DMA, EV_ARAM_DONE, EV_AI_IT, EV_DSP_RUN, EV_EXI_DONE };
 struct Event {
     u64 at;
     EventKind kind;
@@ -1111,6 +1111,7 @@ struct Machine {
     u8 mc_status = 0xC1; // busy | unlocked | ready (observed card status bits)
     int mc_irq_switch = 0;
     bool mc_irq_set = false;
+    bool mc_time = true;           // a card transfer takes the time it takes on the console (false: a recording from before that)
     u32 exi_csr[3]{};
     u8 ipl_pending[4]{};
     int ipl_pending_n = 0;
@@ -3149,6 +3150,14 @@ void mmio_write32(Machine& m, u32 addr, u32 v) {
                 const u32 nmar = mar + len;
                 m.mmio[(base + 4) / 2] = u16(nmar >> 16); m.mmio[(base + 6) / 2] = u16(nmar);
                 m.mmio[(base + 8) / 2] = 0; m.mmio[(base + 10) / 2] = 0;
+                if (m.mc_time) {
+                    // The end comes when the bytes are through (CSR bits 4-6: 1 MHz << n), never inside the call that
+                    // starts the transfer: a game may note that it waits only after that call.
+                    m.mmio[(base + 12) / 2] = u16(v >> 16); // TSTART stays set until then
+                    m.mmio[(base + 14) / 2] = u16(v);
+                    m.schedule(EV_EXI_DONE, m.now + u64(len) * 8 * kCpuHz / (1000000ull << ((m.exi_csr[ch] >> 4) & 7u)), ch);
+                    return;
+                }
             } else if (v & 2) { // DMA through the byte protocol
                 uint8_t* p = m.ram_ptr(mar, len);
                 for (u32 i = 0; p && i < len; ++i) {
@@ -3923,6 +3932,12 @@ void fire_events(Machine& m) {
             if (m.mc_irq_switch & 1) m.exi_csr[0] |= 0x2;
             exi_update_irq(m);
             break;
+        case EV_EXI_DONE: { // a memory card transfer is through
+            m.mmio[(0x6800 + e.arg * 0x14 + 14) / 2] &= u16(~1u); // TSTART
+            m.exi_csr[e.arg] |= 0x8;                              // TCINT
+            exi_update_irq(m);
+            break;
+        }
         case EV_DSP_MAIL:
             if (m.ucode == 4 && (e.arg >> 16) == 0xF355u) { // JAudio: DSP_SYNC, then the mail syncDSP reads
                 dsp_push(m, 0xDCD10004u, true);
@@ -5871,7 +5886,7 @@ int main(int argc, char** argv) {
                 die("LAN: missing core build ID. Rebuild the game core on both devices with the same recipe.");
         }
         id.core = core_id.value;
-        static constexpr const char kLanHostProto[] = "kami-gc-lan-v3"; // v3: the reset button reads as not pressed
+        static constexpr const char kLanHostProto[] = "kami-gc-lan-v4"; // v4: memory card transfers take time
         id.host = kami::lan_fingerprint(kLanHostProto, sizeof(kLanHostProto) - 1);
         {
             std::string o = idle ? idle.text() : std::string(); // both sides must skip the same loop
@@ -5944,6 +5959,10 @@ int main(int argc, char** argv) {
             m.pi_cause &= ~Machine::PI_RESET_UP; // the game saw the button held down when this was recorded
             std::fprintf(stderr, "kami-gc: this session was recorded with the reset button read as pressed, so it replays that way\n");
         }
+        if (!(m.session_rep.flags() & kami::kRecCardTime)) {
+            m.mc_time = false;
+            std::fprintf(stderr, "kami-gc: this session was recorded with memory card transfers that took no time, so it replays that way\n");
+        }
         std::fprintf(stderr, "kami-gc: replaying session %s (%zu KiB recorded memory card)\n",
                      opt.replay_session.c_str(), m.card.size() / 1024);
     } else {
@@ -5954,7 +5973,7 @@ int main(int argc, char** argv) {
         if (!opt.record_session.empty()) {
             std::string rec_err;
             if (!m.session_rec.open(opt.record_session, m.disc.game_id(), m.card, rec_err,
-                                    kami::kRecBase | kami::kRecResetUp | (m.idle_pc ? kami::kRecIdleSkip : 0u), clock)) die(rec_err);
+                                    kami::kRecBase | kami::kRecResetUp | kami::kRecCardTime | (m.idle_pc ? kami::kRecIdleSkip : 0u), clock)) die(rec_err);
             m.rec_on = true;
             std::fprintf(stderr, "kami-gc: recording deterministic session -> %s\n", opt.record_session.c_str());
         }

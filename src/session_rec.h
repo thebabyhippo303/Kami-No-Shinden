@@ -29,6 +29,7 @@ constexpr uint32_t kRecBase = 1u;       // always set
 constexpr uint32_t kRecIdleSkip = 2u;   // the host found and skipped the SDK idle loop
 constexpr uint32_t kRecClock = 4u;      // the console's clock at power-on follows the flags. Without it, it was 2000-01-01
 constexpr uint32_t kRecResetUp = 8u;    // the reset button read as not pressed. Without it, the game saw it held down
+constexpr uint32_t kRecCardTime = 16u;  // a memory card transfer took time. Without it, it was over at once
 
 class RollingRamHash {
   public:
@@ -188,7 +189,7 @@ class SessionReplayer {
             close();
             return false;
         }
-        if (flags & ~(kRecBase | kRecIdleSkip | kRecClock | kRecResetUp)) {
+        if (flags & ~(kRecBase | kRecIdleSkip | kRecClock | kRecResetUp | kRecCardTime)) {
             error = "session recording was made by a newer Kami-No-Shinden: " + path;
             close();
             return false;
